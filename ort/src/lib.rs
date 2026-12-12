@@ -113,6 +113,12 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    /// The largest bucket length in tokens this encoder accepts.
+    #[must_use]
+    pub fn max_len(&self) -> usize {
+        self.max_len
+    }
+
     /// Encodes `text` with special tokens.
     ///
     /// # Errors

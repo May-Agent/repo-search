@@ -1,8 +1,9 @@
 //! The ONNX embedding server: the same OpenAI-compatible HTTP API the
 //! macOS Core ML server speaks — `POST /v1/embeddings`, `GET /v1/models`,
-//! `GET /status`, the `Priority` header and the `Server-Timing` response —
-//! over the [`OrtEmbedder`]s [`OrtEmbedder::open_devices`] opens, one per
-//! device, each owned by its own thread.
+//! `POST /internal/embeddings` (pre-tokenized binary transport), `GET /status`,
+//! the `Priority` header and the `Server-Timing` response — over the
+//! [`OrtEmbedder`]s [`OrtEmbedder::open_devices`] opens, one per device, each
+//! owned by its own thread.
 //!
 //! Where the Core ML server splits queries onto the ANE and bulk indexing
 //! onto a power-gated GPU, this server has interchangeable device
@@ -36,7 +37,7 @@ use repo_search_core::UnitVector;
 use repo_search_core::embed_api::{
     EmbeddingData, EmbeddingRequest, EncodingFormat, ErrorBody, ErrorDetail, GpuStatus, Input,
     LoadStage, ModelEntry, ModelStatus, ModelsResponse, ServerTiming, StatusBody, Urgency, Usage,
-    Window, encode_vector,
+    Window, decode_binary_request, encode_binary_response, encode_vector,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -779,9 +780,13 @@ async fn handle(
     }
     match (request.method(), request.uri().path()) {
         (&Method::POST, "/v1/embeddings") => embeddings(shared, request).await,
+        (&Method::POST, "/internal/embeddings") => internal_embeddings(shared, request).await,
         (&Method::GET, "/v1/models") => models(&shared),
         (&Method::GET, "/status") => status(&shared),
-        (_, "/v1/embeddings") | (_, "/v1/models") | (_, "/status") => reply(
+        (_, "/v1/embeddings")
+        | (_, "/internal/embeddings")
+        | (_, "/v1/models")
+        | (_, "/status") => reply(
             StatusCode::METHOD_NOT_ALLOWED,
             "invalid_request_error",
             "the endpoint does not support this method",
@@ -798,6 +803,111 @@ async fn handle(
     }
 }
 
+/// Reads a request body up to [`BODY_LIMIT`], refusing over-cap bodies
+/// before reading when their declared lower bound already exceeds it.
+async fn read_body(body: Incoming) -> Result<Bytes, Box<Response<Full<Bytes>>>> {
+    if body.size_hint().lower() > BODY_LIMIT as u64 {
+        return Err(Box::new(too_large()));
+    }
+    let body = Limited::new(body, BODY_LIMIT);
+    body.collect()
+        .await
+        .map(http_body_util::Collected::to_bytes)
+        .map_err(|_| Box::new(too_large()))
+}
+
+/// Validates an optional Matryoshka `dimensions` parameter against [`DIMENSIONS`].
+fn validate_dimensions(dimensions: Option<u32>) -> Result<Option<u32>, Box<Response<Full<Bytes>>>> {
+    match dimensions {
+        None => Ok(None),
+        Some(d) if DIMENSIONS.contains(&d) => Ok(Some(d)),
+        Some(d) => Err(Box::new(reply(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("dimensions must be one of {DIMENSIONS:?}, got {d}"),
+            None,
+            &[],
+        ))),
+    }
+}
+
+/// Validates pre-tokenized binary request sequences before dispatch.
+fn validate_token_inputs(
+    inputs: &[Vec<u32>],
+    dimensions: Option<u32>,
+    max_len: usize,
+) -> Result<Option<u32>, Box<Response<Full<Bytes>>>> {
+    if inputs.is_empty() || inputs.iter().any(Vec::is_empty) {
+        return Err(Box::new(reply(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "every input must be a non-empty token sequence",
+            None,
+            &[],
+        )));
+    }
+    if inputs.len() > MAX_INPUTS {
+        return Err(Box::new(reply(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("a request carries at most {MAX_INPUTS} inputs"),
+            None,
+            &[],
+        )));
+    }
+    let dimensions = validate_dimensions(dimensions)?;
+    if let Some(tokens) = inputs.iter().map(Vec::len).find(|&len| len > max_len) {
+        return Err(Box::new(reply(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("input has {tokens} tokens, over the {max_len}-token maximum"),
+            Some("context_length_exceeded"),
+            &[],
+        )));
+    }
+    Ok(dimensions)
+}
+
+/// Submits already-tokenized `ids` to the dispatcher at `urgency` and awaits
+/// the vectors and timing.
+async fn submit_job(
+    shared: &Shared,
+    urgency: Urgency,
+    ids: Vec<Vec<u32>>,
+) -> Result<(Vec<UnitVector>, ServerTiming), Box<Response<Full<Bytes>>>> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if shared
+        .worker
+        .send(Msg::Job(Job::new(urgency, ids, reply_tx)))
+        .is_err()
+    {
+        return Err(Box::new(reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the embedding worker is gone",
+            None,
+            &[],
+        )));
+    }
+    match reply_rx.await {
+        Ok(Ok(answered)) => Ok(answered),
+        Ok(Err(message)) => Err(Box::new(reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            &message,
+            None,
+            &[],
+        ))),
+        Err(_) => Err(Box::new(reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the embedding worker is gone",
+            None,
+            &[],
+        ))),
+    }
+}
+
 /// `POST /v1/embeddings`: readiness, body cap, parse, tokenize, submit,
 /// encode.
 async fn embeddings(shared: Arc<Shared>, request: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -808,15 +918,9 @@ async fn embeddings(shared: Arc<Shared>, request: Request<Incoming>) -> Response
             .get("priority")
             .and_then(|v| v.to_str().ok()),
     );
-    let body = request.into_body();
-    // A declared length over the cap is refused before a byte is read.
-    if body.size_hint().lower() > BODY_LIMIT as u64 {
-        return too_large();
-    }
-    let body = Limited::new(body, BODY_LIMIT);
-    let bytes = match body.collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => return too_large(),
+    let bytes = match read_body(request.into_body()).await {
+        Ok(bytes) => bytes,
+        Err(response) => return *response,
     };
     let parsed: EmbeddingRequest = match serde_json::from_slice(&bytes) {
         Ok(parsed) => parsed,
@@ -865,18 +969,9 @@ async fn embeddings(shared: Arc<Shared>, request: Request<Incoming>) -> Response
             &[],
         );
     }
-    let dimensions = match parsed.dimensions {
-        None => None,
-        Some(d) if DIMENSIONS.contains(&d) => Some(d),
-        Some(d) => {
-            return reply(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &format!("dimensions must be one of {DIMENSIONS:?}, got {d}"),
-                None,
-                &[],
-            );
-        }
+    let dimensions = match validate_dimensions(parsed.dimensions) {
+        Ok(dimensions) => dimensions,
+        Err(response) => return *response,
     };
     let encoder = ready.encoder.clone();
     let ids = match tokio::task::spawn_blocking(move || encoder.encode_batch(inputs)).await {
@@ -910,40 +1005,9 @@ async fn embeddings(shared: Arc<Shared>, request: Request<Incoming>) -> Response
         }
     };
     let prompt_tokens = ids.iter().map(Vec::len).sum::<usize>() as u32;
-    let (reply_tx, reply_rx) = oneshot::channel();
-    if shared
-        .worker
-        .send(Msg::Job(Job::new(urgency, ids, reply_tx)))
-        .is_err()
-    {
-        return reply(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "the embedding worker is gone",
-            None,
-            &[],
-        );
-    }
-    let (vectors, timing) = match reply_rx.await {
-        Ok(Ok(answered)) => answered,
-        Ok(Err(message)) => {
-            return reply(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                &message,
-                None,
-                &[],
-            );
-        }
-        Err(_) => {
-            return reply(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "the embedding worker is gone",
-                None,
-                &[],
-            );
-        }
+    let (vectors, timing) = match submit_job(&shared, urgency, ids).await {
+        Ok(answered) => answered,
+        Err(response) => return *response,
     };
     let format = parsed.encoding_format.unwrap_or(EncodingFormat::Float);
     let data = vectors
@@ -982,6 +1046,74 @@ async fn embeddings(shared: Arc<Shared>, request: Request<Incoming>) -> Response
     )
 }
 
+/// `POST /internal/embeddings`: pre-tokenized little-endian binary transport
+/// (`RSE1` request, `RSV1` response) that submits token sequences straight to
+/// the dispatcher without server-side tokenization or JSON/base64 framing.
+/// Errors still return the standard JSON envelope.
+async fn internal_embeddings(
+    shared: Arc<Shared>,
+    request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let _busy = Busy::new(&shared);
+    let urgency = Urgency::from_header(
+        request
+            .headers()
+            .get("priority")
+            .and_then(|v| v.to_str().ok()),
+    );
+    let bytes = match read_body(request.into_body()).await {
+        Ok(bytes) => bytes,
+        Err(response) => return *response,
+    };
+    let parsed = match decode_binary_request(&bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("invalid request body: {error}"),
+                None,
+                &[],
+            );
+        }
+    };
+    let ready = match ready(&shared) {
+        Found::Ready(ready) => ready,
+        Found::Reply(response) => return response,
+    };
+    if parsed.model != ready.id {
+        return reply(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            &format!("the model {} does not exist", parsed.model),
+            Some("model_not_found"),
+            &[],
+        );
+    }
+    let dimensions =
+        match validate_token_inputs(&parsed.inputs, parsed.dimensions, ready.encoder.max_len()) {
+            Ok(dimensions) => dimensions,
+            Err(response) => return *response,
+        };
+    let (vectors, timing) = match submit_job(&shared, urgency, parsed.inputs).await {
+        Ok(answered) => answered,
+        Err(response) => return *response,
+    };
+    let vectors: Vec<UnitVector> = match dimensions {
+        Some(d) => vectors
+            .into_iter()
+            .map(|vector| UnitVector::normalize(vector.as_slice()[..d as usize].to_vec()))
+            .collect(),
+        None => vectors,
+    };
+    let body = encode_binary_response(&vectors).expect("response vectors encode");
+    binary(
+        StatusCode::OK,
+        body,
+        &[("server-timing", &timing.to_header())],
+    )
+}
+
 /// The model is ready, or the request already has its reply.
 enum Found {
     /// `Model::Ready`.
@@ -990,9 +1122,9 @@ enum Found {
     Reply(Response<Full<Bytes>>),
 }
 
-/// Resolves the model's readiness for `/v1/` handlers. A `Failed` state
-/// fires one retry — the loader's sync inbox, so a full channel means a
-/// retry is already queued.
+/// Resolves the model's readiness for `/v1/` and `/internal/` handlers. A
+/// `Failed` state fires one retry — the loader's sync inbox, so a full channel
+/// means a retry is already queued.
 fn ready(shared: &Shared) -> Found {
     match &*shared.state.borrow() {
         Model::Ready(ready) => Found::Ready(ready.clone()),
@@ -1094,11 +1226,35 @@ fn json(
     body: String,
     headers: &[(&'static str, &str)],
 ) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::from(body)));
+    response_with(status, "application/json", Bytes::from(body), headers)
+}
+
+/// A binary reply with extra headers.
+fn binary(
+    status: StatusCode,
+    body: Vec<u8>,
+    headers: &[(&'static str, &str)],
+) -> Response<Full<Bytes>> {
+    response_with(
+        status,
+        "application/octet-stream",
+        Bytes::from(body),
+        headers,
+    )
+}
+
+/// A reply with `content-type` and extra headers.
+fn response_with(
+    status: StatusCode,
+    content_type: &'static str,
+    body: Bytes,
+    headers: &[(&'static str, &str)],
+) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(body));
     *response.status_mut() = status;
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static("application/json"),
+        hyper::header::HeaderValue::from_static(content_type),
     );
     for (name, value) in headers {
         response.headers_mut().insert(
@@ -1411,5 +1567,84 @@ mod tests {
         // does not overtake q1.
         let run = assemble_run(&mut urgent, &buckets, &w, 256).expect("urgent");
         assert_eq!(run.parts, [(10, 0), (11, 0)]);
+    }
+
+    #[tokio::test]
+    async fn validate_token_inputs_enforces_empty_cap_dimensions_and_max_len() {
+        assert_eq!(
+            validate_token_inputs(&[vec![1, 2, 3]], None, 512).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_token_inputs(&[vec![1; 512]], Some(256), 512).unwrap(),
+            Some(256)
+        );
+
+        let empty = validate_token_inputs(&[], None, 512).unwrap_err();
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+
+        let empty_seq = validate_token_inputs(&[vec![1], Vec::new()], None, 512).unwrap_err();
+        assert_eq!(empty_seq.status(), StatusCode::BAD_REQUEST);
+
+        let too_many =
+            validate_token_inputs(&vec![vec![1]; MAX_INPUTS + 1], None, 512).unwrap_err();
+        assert_eq!(too_many.status(), StatusCode::BAD_REQUEST);
+
+        let bad_dim = validate_token_inputs(&[vec![1, 2]], Some(100), 512).unwrap_err();
+        assert_eq!(bad_dim.status(), StatusCode::BAD_REQUEST);
+
+        let too_long = validate_token_inputs(&[vec![1; 513]], None, 512).unwrap_err();
+        assert_eq!(too_long.status(), StatusCode::BAD_REQUEST);
+        let bytes = (*too_long)
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let envelope: ErrorBody = serde_json::from_slice(&bytes).expect("json error");
+        assert_eq!(
+            envelope.error.code.as_deref(),
+            Some("context_length_exceeded")
+        );
+    }
+
+    #[tokio::test]
+    async fn binary_reply_sets_octet_stream_and_server_timing() {
+        let timing = ServerTiming {
+            wait: Duration::from_micros(250),
+            overtaken: 3,
+        };
+        let payload = encode_binary_response(&[vector(1.0), vector(2.0)]).expect("encodes");
+        let response = binary(
+            StatusCode::OK,
+            payload,
+            &[("server-timing", &timing.to_header())],
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(hyper::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("server-timing")
+                .and_then(|v| v.to_str().ok())
+                .map(ServerTiming::from_header),
+            Some(timing)
+        );
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let decoded = repo_search_core::embed_api::decode_binary_response(&bytes).expect("decodes");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], vector(1.0).as_slice());
+        assert_eq!(decoded[1], vector(2.0).as_slice());
     }
 }

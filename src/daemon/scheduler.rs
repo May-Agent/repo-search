@@ -30,17 +30,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use repo_search_core::embed_api::{ServerTiming, Urgency, Window};
-use repo_search_core::model::{BUCKETS, DOCUMENT};
+use repo_search_core::model::BUCKETS;
 use repo_search_core::reconcile::PendingChunk;
 use repo_search_core::store::ContentHash;
-use repo_search_core::{QueryTask, UnitVector};
+use repo_search_core::{QueryTask, TokenCounter, UnitVector};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tracing::{debug, error};
 
 use super::Error;
 use super::counter::PromptCounter;
-use super::server::{Embeddings, RequestError};
+use super::server::{EmbedInput, Embeddings, RequestError};
 use super::writer::WriterHandle;
 
 /// Inbox capacity of the scheduler and every component channel.
@@ -99,13 +99,16 @@ pub enum IndexClass {
     Background,
 }
 
-/// A chunk handed to the scheduler with its token count.
+/// A chunk handed to the scheduler with its token count and optional
+/// pre-tokenized document token ids.
 #[derive(Debug, Clone)]
 pub struct PendingItem {
     /// The chunk to embed.
     pub chunk: PendingChunk,
     /// `TokenCounter::document_tokens` of the chunk, counted by the caller.
     pub tokens: u32,
+    /// Pre-tokenized document token ids, when the counter wraps a real tokenizer.
+    pub ids: Option<Box<[u32]>>,
 }
 
 /// Sent to a worktree's `stage1_done` channel once, when every stage-1
@@ -496,15 +499,39 @@ impl SchedulerHandle {
 pub struct Closed;
 
 /// What a query's request `input` is: `task`'s prompt for `query`, cut to
-/// the model's cap. Production is [`PromptCounter::query_input`].
+/// the model's cap, plus optional pre-tokenized ids for binary transport.
+/// Production is [`PromptCounter`].
 pub trait QueryInput: Send + Sync + 'static {
     /// `task`'s prompt for `query`, truncated to the model's token cap.
     fn input(&self, task: QueryTask, query: &str) -> String;
+
+    /// `task`'s prompt for `query`, truncated to the model's token cap,
+    /// paired with its token ids when the implementation wraps a real
+    /// tokenizer.
+    fn encode_query(&self, task: QueryTask, query: &str) -> (String, Option<Arc<[u32]>>) {
+        (self.input(task, query), None)
+    }
+
+    /// Encodes a document chunk (`title`, `text`) to token ids when the
+    /// implementation wraps a real tokenizer, for on-the-spot `DocumentsJob`
+    /// chunks that did not come through `count_pending`.
+    fn encode_document(&self, _title: &str, _text: &str) -> Option<Arc<[u32]>> {
+        None
+    }
 }
 
 impl QueryInput for PromptCounter {
     fn input(&self, task: QueryTask, query: &str) -> String {
         self.query_input(task, query)
+    }
+
+    fn encode_query(&self, task: QueryTask, query: &str) -> (String, Option<Arc<[u32]>>) {
+        let (text, ids) = self.query_tokens(task, query);
+        (text, Some(Arc::from(ids)))
+    }
+
+    fn encode_document(&self, title: &str, text: &str) -> Option<Arc<[u32]>> {
+        TokenCounter::encode_document(self, title, text).map(Arc::from)
     }
 }
 
@@ -523,8 +550,9 @@ enum Queue {
 struct Item {
     repo: RepoId,
     hash: ContentHash,
-    chunk: PendingChunk,
+    chunk: Arc<PendingChunk>,
     tokens: u32,
+    ids: Option<Arc<[u32]>>,
     /// Derived: `Stage1` while any interested worktree is still in
     /// stage 1 or has an `index --wait` attached.
     class: IndexClass,
@@ -990,7 +1018,7 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
             let generation = self.next_generation;
             self.next_generation += 1;
             let entry = &self.items[&item];
-            let input = DOCUMENT.format(&entry.chunk.title, &entry.chunk.text);
+            let input = EmbedInput::document(entry.chunk.clone(), entry.ids.clone());
             let hash = entry.chunk.content_hash;
             let writer = self.writers[&entry.repo].clone();
             entries.push((item, generation, hash, input, writer));
@@ -1001,7 +1029,10 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
             let (item, generation, hash, input, writer) =
                 entries.into_iter().next().expect("checked len == 1");
             tokio::spawn(async move {
-                match embeddings.embed(vec![input], urgency).await {
+                match embeddings
+                    .embed_inputs(std::slice::from_ref(&input), urgency)
+                    .await
+                {
                     Ok(answered) => {
                         let vector = answered
                             .vectors
@@ -1029,11 +1060,11 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
             })
         } else {
             tokio::spawn(async move {
-                let texts: Vec<String> = entries
+                let batch_inputs: Vec<EmbedInput> = entries
                     .iter()
                     .map(|(_, _, _, input, _)| input.clone())
                     .collect();
-                match embeddings.embed(texts, urgency).await {
+                match embeddings.embed_inputs(&batch_inputs, urgency).await {
                     Ok(answered) => {
                         for ((item, generation, hash, _, writer), vector) in
                             entries.into_iter().zip(answered.vectors)
@@ -1046,7 +1077,10 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
                         // One input in the batch exceeded the server's cap:
                         // retry individually so its siblings still embed.
                         for (item, generation, hash, input, writer) in entries {
-                            match embeddings.embed(vec![input], urgency).await {
+                            match embeddings
+                                .embed_inputs(std::slice::from_ref(&input), urgency)
+                                .await
+                            {
                                 Ok(answered) => {
                                     let vector = answered
                                         .vectors
@@ -1339,7 +1373,7 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
         class: IndexClass,
         pending: PendingItem,
     ) {
-        let PendingItem { chunk, tokens } = pending;
+        let PendingItem { chunk, tokens, ids } = pending;
         let key = (repo, chunk.content_hash);
         let item = match self.by_hash.get(&key) {
             Some(&item) => item,
@@ -1359,8 +1393,9 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
                     Item {
                         repo,
                         hash: chunk.content_hash,
-                        chunk,
+                        chunk: Arc::new(chunk),
                         tokens,
+                        ids: ids.map(Arc::from),
                         class,
                         queue,
                         worktrees: Vec::new(),
@@ -1584,13 +1619,17 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
             let _ = job.reply.send(Err(EmbedError::SchedulerGone));
             return;
         };
-        let input = self.query_input.input(job.task, &job.text);
+        let (text, tokens) = self.query_input.encode_query(job.task, &job.text);
+        let input = EmbedInput::prompt(text, tokens);
         let embeddings = self.embeddings.clone();
         let worktree = job.worktree;
         self.queries_in_flight += 1;
         tokio::spawn(async move {
             match embeddings
-                .embed(vec![input], Urgency::new(URGENCY_INTERACTIVE))
+                .embed_inputs(
+                    std::slice::from_ref(&input),
+                    Urgency::new(URGENCY_INTERACTIVE),
+                )
                 .await
             {
                 Ok(answered) => {
@@ -1638,10 +1677,13 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
             let _ = job.reply.send(Err(EmbedError::SchedulerGone));
             return;
         };
-        let inputs: Vec<String> = job
+        let inputs: Vec<EmbedInput> = job
             .requests
             .iter()
-            .map(|(task, text)| self.query_input.input(*task, text))
+            .map(|(task, text)| {
+                let (prompt, tokens) = self.query_input.encode_query(*task, text);
+                EmbedInput::prompt(prompt, tokens)
+            })
             .collect();
         let expected = inputs.len();
         let embeddings = self.embeddings.clone();
@@ -1649,7 +1691,7 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
         self.queries_in_flight += 1;
         tokio::spawn(async move {
             match embeddings
-                .embed(inputs, Urgency::new(URGENCY_INTERACTIVE))
+                .embed_inputs(&inputs, Urgency::new(URGENCY_INTERACTIVE))
                 .await
             {
                 Ok(answered) => {
@@ -1736,20 +1778,32 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
             let _ = reply.send(Err(EmbedError::SchedulerGone));
             return;
         };
-        let inputs: Vec<(ContentHash, String)> = embed
-            .iter()
+        let pending_inputs: Vec<_> = embed
+            .into_iter()
             .map(|chunk| {
-                (
-                    chunk.content_hash,
-                    DOCUMENT.format(&chunk.title, &chunk.text),
-                )
+                let hash = chunk.content_hash;
+                let existing_ids = self
+                    .by_hash
+                    .get(&(repo, hash))
+                    .and_then(|item| self.items[item].ids.clone());
+                (hash, Arc::new(chunk), existing_ids)
             })
             .collect();
+        let query_input = self.query_input.clone();
         let embeddings = self.embeddings.clone();
         let task = tokio::spawn(async move {
-            let texts: Vec<String> = inputs.iter().map(|(_, text)| text.clone()).collect();
+            let inputs: Vec<(ContentHash, EmbedInput)> = pending_inputs
+                .into_iter()
+                .map(|(hash, chunk, existing_ids)| {
+                    let ids = existing_ids
+                        .or_else(|| query_input.encode_document(&chunk.title, &chunk.text));
+                    (hash, EmbedInput::document(chunk, ids))
+                })
+                .collect();
+            let batch_inputs: Vec<EmbedInput> =
+                inputs.iter().map(|(_, input)| input.clone()).collect();
             match embeddings
-                .embed(texts, Urgency::new(URGENCY_INTERACTIVE))
+                .embed_inputs(&batch_inputs, Urgency::new(URGENCY_INTERACTIVE))
                 .await
             {
                 Ok(answered) => {
@@ -1767,9 +1821,12 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
                 Err(error) if error.is_input_refusal() => {
                     let mut timing = ServerTiming::default();
                     let mut skipped = Vec::new();
-                    for (hash, text) in inputs {
+                    for (hash, input) in inputs {
                         match embeddings
-                            .embed(vec![text], Urgency::new(URGENCY_INTERACTIVE))
+                            .embed_inputs(
+                                std::slice::from_ref(&input),
+                                Urgency::new(URGENCY_INTERACTIVE),
+                            )
                             .await
                         {
                             Ok(answered) => {

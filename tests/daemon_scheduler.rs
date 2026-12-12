@@ -33,9 +33,9 @@ use repo_search::daemon::scheduler::{
     self, Counts, DocumentsJob, EmbedError, Enqueue, IndexClass, Interest, QueriesJob, QueryJob,
     RepoId, SchedulerHandle, SchedulerMsg, Stage1Done, WorktreeId,
 };
-use repo_search::daemon::server::{Embeddings, Endpoint, ServerClient};
+use repo_search::daemon::server::{EmbedInput, Embeddings, Endpoint, ServerClient};
 use repo_search::daemon::{Error, writer};
-use repo_search_core::embed_api::{Urgency, Window};
+use repo_search_core::embed_api::{Urgency, Window, decode_binary_request, encode_binary_response};
 use repo_search_core::reconcile::PendingChunk;
 use repo_search_core::store::{ContentHash, VectorCache};
 use repo_search_core::{QueryTask, UnitVector};
@@ -122,6 +122,7 @@ fn pending(seq: u64, tokens: u32) -> scheduler::PendingItem {
             lines: 1..=1,
         },
         tokens,
+        ids: None,
     }
 }
 
@@ -2210,5 +2211,227 @@ async fn queries_job_batches_code_and_docs_into_one_interactive_request() {
             .iter()
             .all(|r| r.urgency.get() == 0 && r.batch_len == 2),
         "both query tasks went in one single u=0 batch: {query_records:?}"
+    );
+}
+
+/// Helper to build a binary `RSV1` HTTP response with an optional `Server-Timing`.
+fn binary_response(vectors: &[&[f32]], timing: Option<&str>) -> embed_server::Response {
+    let payload = encode_binary_response(vectors).expect("encodes RSV1");
+    let mut builder = hyper::Response::builder()
+        .status(200)
+        .header("content-type", "application/octet-stream");
+    if let Some(timing) = timing {
+        builder = builder.header("server-timing", timing);
+    }
+    builder
+        .body(http_body_util::Full::new(bytes::Bytes::from(payload)))
+        .expect("response builds")
+}
+
+/// `ServerClient::embed_inputs` sends `RSE1` binary requests to
+/// `POST /internal/embeddings`, parses `RSV1` vectors and `Server-Timing`, and
+/// retries once on a transport error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_client_binary_transport_round_trips_and_retries_transport_error() {
+    let server = serve(|conn, call| {
+        assert_eq!(call.path, "/internal/embeddings");
+        let parsed = decode_binary_request(&call.body).expect("valid RSE1 request");
+        assert_eq!(parsed.model, TEST_MODEL);
+        assert_eq!(parsed.dimensions, None);
+        assert_eq!(parsed.inputs, vec![vec![2, 10, 20, 1], vec![2, 30, 1]]);
+        if conn == 1 {
+            None
+        } else {
+            Some(binary_response(
+                &[&[1.0, 0.0, 0.0], &[0.0, 1.0, 0.0]],
+                Some("wait;dur=2.500, overtaken;desc=\"4\""),
+            ))
+        }
+    });
+    let inputs = vec![
+        EmbedInput::prompt(
+            "first".to_owned(),
+            Some(Arc::from([2u32, 10, 20, 1].as_slice())),
+        ),
+        EmbedInput::prompt(
+            "second".to_owned(),
+            Some(Arc::from([2u32, 30, 1].as_slice())),
+        ),
+    ];
+    let answered = client(server.addr())
+        .embed_inputs(&inputs, Urgency::new(3))
+        .await
+        .expect("binary embed succeeds after retry");
+    assert_eq!(answered.vectors.len(), 2);
+    assert!((answered.vectors[0].as_slice()[0] - 1.0).abs() < 1e-6);
+    assert!((answered.vectors[1].as_slice()[1] - 1.0).abs() < 1e-6);
+    assert_eq!(answered.timing.wait, Duration::from_micros(2500));
+    assert_eq!(answered.timing.overtaken, 4);
+    assert_eq!(server.conns(), vec![1, 2]);
+}
+
+/// When an older server answers `404` without an error code (unknown path) or
+/// `405`, `ServerClient` transparently falls back to `POST /v1/embeddings` and
+/// remembers not to probe `/internal/embeddings` on subsequent calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_client_falls_back_on_404_unknown_path_and_405() {
+    for status in [404u16, 405u16] {
+        let server = serve(move |_, call| match call.path.as_str() {
+            "/internal/embeddings" => Some(json_response(status, error_body("unknown path"), None)),
+            "/v1/embeddings" => Some(json_response(
+                200,
+                embeddings_body(&[&[0.0, 1.0, 0.0]]),
+                None,
+            )),
+            other => panic!("unexpected path {other}"),
+        });
+        let c = client(server.addr());
+        let chunk = Arc::new(PendingChunk {
+            path: "src/lib.rs".to_owned(),
+            content_hash: ContentHash::of_chunk("lib.rs", "fn f() {}"),
+            title: "lib.rs".to_owned(),
+            text: "fn f() {}".to_owned(),
+            lines: 1..=1,
+        });
+        let inputs = vec![EmbedInput::document(
+            chunk,
+            Some(Arc::from([2u32, 42, 1].as_slice())),
+        )];
+
+        let first = c
+            .embed_inputs(&inputs, Urgency::new(3))
+            .await
+            .expect("falls back to /v1/embeddings");
+        assert_eq!(first.vectors.len(), 1);
+        assert!((first.vectors[0].as_slice()[1] - 1.0).abs() < 1e-6);
+
+        // Second call goes straight to /v1/embeddings without probing /internal/embeddings again.
+        let second = c
+            .embed_inputs(&inputs, Urgency::new(3))
+            .await
+            .expect("subsequent call succeeds directly on /v1/embeddings");
+        assert_eq!(second.vectors.len(), 1);
+
+        let recorded = server.recorded();
+        let paths: Vec<&str> = recorded.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["/internal/embeddings", "/v1/embeddings", "/v1/embeddings"],
+            "status {status}"
+        );
+        assert_eq!(
+            recorded[1].body["input"],
+            serde_json::json!(["title: lib.rs | text: fn f() {}"])
+        );
+    }
+}
+
+/// A `404` carrying `code: Some("model_not_found")` is a model-mismatch error
+/// and must NEVER silently fall back to `POST /v1/embeddings`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_client_does_not_fall_back_on_404_model_not_found() {
+    let server = serve(|_, call| {
+        assert_eq!(
+            call.path, "/internal/embeddings",
+            "must not fall back to /v1/embeddings"
+        );
+        Some(json_response(
+            404,
+            serde_json::json!({
+                "error": {
+                    "message": "the model test-model does not exist",
+                    "type": "invalid_request_error",
+                    "param": null,
+                    "code": "model_not_found"
+                }
+            }),
+            None,
+        ))
+    });
+    let inputs = vec![EmbedInput::prompt(
+        "query".to_owned(),
+        Some(Arc::from([2u32, 9, 1].as_slice())),
+    )];
+    let error = client(server.addr())
+        .embed_inputs(&inputs, Urgency::new(0))
+        .await
+        .expect_err("model_not_found fails immediately");
+    assert!(
+        matches!(
+            error,
+            repo_search::daemon::server::Error::Status {
+                status: 404,
+                code: Some(ref code),
+                ..
+            } if code == "model_not_found"
+        ),
+        "expected 404 model_not_found, got {error:?}"
+    );
+    let paths: Vec<String> = server.recorded().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, vec!["/internal/embeddings"]);
+}
+
+/// A `400 context_length_exceeded` from `/internal/embeddings` surfaces as an
+/// input refusal without falling back to `/v1/embeddings`, and inputs without
+/// pre-tokenized ids go straight to `/v1/embeddings`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_client_binary_input_refusal_and_untokenized_path() {
+    use repo_search::daemon::server::RequestError as _;
+
+    let server = serve(|_, call| match call.path.as_str() {
+        "/internal/embeddings" => Some(json_response(
+            400,
+            serde_json::json!({
+                "error": {
+                    "message": "input has 513 tokens, over the 512-token maximum",
+                    "type": "invalid_request_error",
+                    "param": null,
+                    "code": "context_length_exceeded"
+                }
+            }),
+            None,
+        )),
+        "/v1/embeddings" => Some(json_response(
+            200,
+            embeddings_body(&[&[0.0, 0.0, 1.0]]),
+            None,
+        )),
+        other => panic!("unexpected path {other}"),
+    });
+    let c = client(server.addr());
+    let over = vec![EmbedInput::prompt(
+        "huge".to_owned(),
+        Some(Arc::from(vec![1u32; 513].into_boxed_slice())),
+    )];
+    let error = c
+        .embed_inputs(&over, Urgency::new(3))
+        .await
+        .expect_err("over-cap input refused");
+    assert!(
+        error.is_input_refusal(),
+        "expected input refusal: {error:?}"
+    );
+
+    // Untokenized document input goes straight to /v1/embeddings and formats lazily.
+    let chunk = Arc::new(PendingChunk {
+        path: "src/main.rs".to_owned(),
+        content_hash: ContentHash::of_chunk("main.rs", "fn main() {}"),
+        title: "main.rs".to_owned(),
+        text: "fn main() {}".to_owned(),
+        lines: 1..=1,
+    });
+    let untokenized = vec![EmbedInput::document(chunk, None)];
+    let answered = c
+        .embed_inputs(&untokenized, Urgency::new(7))
+        .await
+        .expect("untokenized goes to /v1/embeddings");
+    assert_eq!(answered.vectors.len(), 1);
+
+    let recorded = server.recorded();
+    let paths: Vec<&str> = recorded.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, vec!["/internal/embeddings", "/v1/embeddings"]);
+    assert_eq!(
+        recorded[1].body["input"],
+        serde_json::json!(["title: main.rs | text: fn main() {}"])
     );
 }
