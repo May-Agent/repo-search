@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11](https://github.com/May-Agent/repo-search/compare/client/v0.0.10...client/v0.0.11) - 2026-12-12
+
+### Other
+
+- *(cli,daemon)* avoid binary hashing, git spawns, and dir scans on warm searches
+
 ## [0.0.10](https://github.com/May-Agent/repo-search/compare/client/v0.0.9...client/v0.0.10) - 2026-11-17
 
 ### Fixed

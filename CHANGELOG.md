@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.16](https://github.com/May-Agent/repo-search/compare/v0.0.15...v0.0.16) - 2026-12-12
+
+### Other
+
+- *(core,coreml,server)* [**breaking**] add len_32/len_64 Core ML buckets and true batched GPU functions
+- *(ort)* build text-only fp16 ONNX archive with zero-copy 5D GQA
+- add pre-tokenized binary transport between daemon and server
+- *(core,daemon)* index chunk filters, cache reconciler state, and batch query embeddings
+- *(core,daemon)* optimize SQLite store, vector I/O, KNN scan, and lazy retrieval
+- *(embed,daemon)* optimize ORT, Core ML, and daemon embedding pipeline
+- *(core,daemon)* streamline scan, chunking and token counting
+- *(cli,daemon)* avoid binary hashing, git spawns, and dir scans on warm searches
+- dispatch the crates.io publish on each release tag and publish repo-search-ort
+
 ## [0.0.15](https://github.com/May-Agent/repo-search/compare/v0.0.14...v0.0.15) - 2026-11-17
 
 ### Fixed
