@@ -710,20 +710,21 @@ impl OrtEmbedder {
                 .extend(std::iter::repeat_n(0i64, width - ids.len()));
         }
         let shape = [ids.len(), width];
-        let mut inputs: Vec<(&str, ort::session::SessionInputValue<'_>)> =
-            Vec::with_capacity(2 + self.extras.len());
-        inputs.push((
-            "input_ids",
-            TensorRef::from_array_view((shape, self.input_ids_buf.as_slice()))?.into(),
-        ));
-        inputs.push((
-            "attention_mask",
-            TensorRef::from_array_view((shape, self.mask_buf.as_slice()))?.into(),
-        ));
-        for (name, tensor) in &self.extras {
-            inputs.push((name.as_str(), tensor.into()));
-        }
-        let outputs = self.session.run(inputs)?;
+        let ids_val = TensorRef::from_array_view((shape, self.input_ids_buf.as_slice()))?;
+        let mask_val = TensorRef::from_array_view((shape, self.mask_buf.as_slice()))?;
+        let outputs = if self.extras.is_empty() {
+            self.session
+                .run(ort::inputs!["input_ids" => ids_val, "attention_mask" => mask_val])?
+        } else {
+            let mut inputs: Vec<(&str, ort::session::SessionInputValue<'_>)> =
+                Vec::with_capacity(2 + self.extras.len());
+            inputs.push(("input_ids", ids_val.into()));
+            inputs.push(("attention_mask", mask_val.into()));
+            for (name, tensor) in &self.extras {
+                inputs.push((name.as_str(), tensor.into()));
+            }
+            self.session.run(inputs)?
+        };
         let embedding = &outputs["sentence_embedding"];
         let (shape, floats) = embedding.try_extract_tensor::<f32>()?;
         let per = shape
