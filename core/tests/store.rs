@@ -966,6 +966,192 @@ fn the_extension_filter_is_ascii_case_insensitive() {
 }
 
 #[test]
+fn indexed_filters_match_extensions_member_kinds_paths_and_symbols() {
+    use repo_search_core::chunk::ChunkKind;
+    use repo_search_core::store::{ChunkFilter, MemberRecord, Side};
+
+    let tree = tempfile::tempdir().unwrap();
+    let (dirs, _dirs_tmp) = dirs();
+    let index = block_on(Index::open(&dirs, tree.path())).unwrap();
+    let doc_kind = ChunkKind::Doc.static_name().unwrap();
+
+    let make = |title: &str, kind: &str, member_kind: &str, symbol: &str, text: &str| {
+        let mut rec = chunk(1..=3, title, kind, text);
+        rec.members = vec![MemberRecord {
+            bytes: 0..text.len() as u64,
+            kind: member_kind.to_owned(),
+            cut: 0,
+            symbol: symbol.to_owned(),
+        }];
+        rec
+    };
+
+    // Direct function_item chunk in multi-dot uppercase Rust file.
+    let rs_fn = make(
+        "src/a.b.RS › fn alpha",
+        "function_item",
+        "function_item",
+        "alpha",
+        "alpha common",
+    );
+    // Packed chunk whose chunk.kind is `packed`, holding a `function_item` member.
+    let rs_packed = make(
+        "src/packed.rs › fn beta",
+        "packed",
+        "function_item",
+        "Env::beta",
+        "beta common",
+    );
+    // Struct chunk in Rust.
+    let rs_struct = make(
+        "src/types.rs › struct S",
+        "struct_item",
+        "struct_item",
+        "S",
+        "struct common",
+    );
+    // Python function chunk.
+    let py_fn = make(
+        "scripts/run.py › def gamma",
+        "function_definition",
+        "function_definition",
+        "gamma",
+        "gamma common",
+    );
+    // Extensionless file inside a directory whose name ends in `.rs`.
+    let no_ext = make(
+        "dir.rs/Makefile › target",
+        "function_item",
+        "function_item",
+        "make_target",
+        "make common",
+    );
+    // Uppercase Markdown doc chunk.
+    let md_doc = make(
+        "docs/GUIDE.MD › Intro",
+        doc_kind,
+        doc_kind,
+        "",
+        "guide common",
+    );
+
+    let fixtures = [
+        ("src/a.b.RS", rs_fn),
+        ("src/packed.rs", rs_packed),
+        ("src/types.rs", rs_struct),
+        ("scripts/run.py", py_fn),
+        ("dir.rs/Makefile", no_ext),
+        ("docs/GUIDE.MD", md_doc),
+    ];
+    let mut hash_by_path = std::collections::HashMap::new();
+    for (path, rec) in fixtures {
+        hash_by_path.insert(path, rec.content_hash);
+        block_on(index.replace_file(state(path, path.as_bytes()), vec![rec])).unwrap();
+    }
+
+    let hashes_set = |filter: ChunkFilter| -> HashSet<ContentHash> {
+        block_on(index.hashes_matching(filter))
+            .unwrap()
+            .into_iter()
+            .collect()
+    };
+
+    // --lang rust --kind fn hits both direct chunk.kind and packed member.kind,
+    // handles uppercase & multi-dot extensions, and ignores `dir.rs/Makefile`.
+    let rust_fns = ChunkFilter {
+        side: Side::Code,
+        paths: None,
+        extensions: vec!["rs"],
+        kinds: vec!["function_item".to_owned()],
+        symbol: None,
+    };
+    let expected_rust_fns =
+        HashSet::from([hash_by_path["src/a.b.RS"], hash_by_path["src/packed.rs"]]);
+    assert_eq!(hashes_set(rust_fns.clone()), expected_rust_fns);
+    assert_eq!(
+        block_on(index.bm25("\"common\"".to_owned(), rust_fns.clone(), 20))
+            .unwrap()
+            .len(),
+        2
+    );
+    let by_h = block_on(index.chunks_with_hashes(
+        vec![
+            hash_by_path["src/a.b.RS"],
+            hash_by_path["src/packed.rs"],
+            hash_by_path["src/types.rs"],
+            hash_by_path["dir.rs/Makefile"],
+        ],
+        rust_fns,
+    ))
+    .unwrap();
+    assert_eq!(by_h.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 0, 0]);
+
+    // --lang rust --kind fn --symbol Env::* narrows to the packed chunk.
+    assert_eq!(
+        hashes_set(ChunkFilter {
+            side: Side::Code,
+            paths: None,
+            extensions: vec!["RS"],
+            kinds: vec!["function_item".to_owned()],
+            symbol: Some("Env::*".to_owned()),
+        }),
+        HashSet::from([hash_by_path["src/packed.rs"]])
+    );
+
+    // --symbol alone (no path/lang/kind).
+    assert_eq!(
+        hashes_set(ChunkFilter {
+            side: Side::Code,
+            paths: None,
+            extensions: Vec::new(),
+            kinds: Vec::new(),
+            symbol: Some("gam*".to_owned()),
+        }),
+        HashSet::from([hash_by_path["scripts/run.py"]])
+    );
+
+    // --lang rust alone excludes py, docs, and extensionless `dir.rs/Makefile`.
+    assert_eq!(
+        hashes_set(ChunkFilter {
+            side: Side::Code,
+            paths: None,
+            extensions: vec!["rs"],
+            kinds: Vec::new(),
+            symbol: None,
+        }),
+        HashSet::from([
+            hash_by_path["src/a.b.RS"],
+            hash_by_path["src/packed.rs"],
+            hash_by_path["src/types.rs"],
+        ])
+    );
+
+    // --path + --kind + --lang.
+    assert_eq!(
+        hashes_set(ChunkFilter {
+            side: Side::Code,
+            paths: Some(vec!["src/packed.rs".to_owned(), "src/types.rs".to_owned()]),
+            extensions: vec!["rs"],
+            kinds: vec!["function_item".to_owned()],
+            symbol: None,
+        }),
+        HashSet::from([hash_by_path["src/packed.rs"]])
+    );
+
+    // Docs side with uppercase MD extension.
+    assert_eq!(
+        hashes_set(ChunkFilter {
+            side: Side::Docs,
+            paths: None,
+            extensions: vec!["md"],
+            kinds: Vec::new(),
+            symbol: None,
+        }),
+        HashSet::from([hash_by_path["docs/GUIDE.MD"]])
+    );
+}
+
+#[test]
 fn the_phase_defaults_to_first_index_and_survives_reopen_and_realignment() {
     use repo_search_core::store::Phase;
 

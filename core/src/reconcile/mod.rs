@@ -37,7 +37,8 @@ use tokio::sync::oneshot;
 
 use crate::TokenCounter;
 use crate::store::{
-    self, Applied, ContentHash, Index, Side, StoredChunk, UnchunkableReason, VectorCache,
+    self, Applied, ContentHash, FileChange, FileState, Index, Side, StoredChunk, Unchunkable,
+    UnchunkableReason, VectorCache,
 };
 
 /// Failures of a reconcile pass.
@@ -269,13 +270,49 @@ pub struct Counts {
     pub reads: Reads,
 }
 
+/// Cached `files` and `unchunkable` tables kept in step with every applied
+/// pass so warm barriers do not reload and reallocate every stored fingerprint.
+struct FileTables {
+    stored: HashMap<String, FileState>,
+    recorded: HashMap<String, Unchunkable>,
+}
+
+impl FileTables {
+    fn apply(&mut self, change: &FileChange) {
+        match change {
+            FileChange::Replace(state, _) => {
+                self.recorded.remove(&state.path);
+                self.stored.insert(state.path.clone(), state.clone());
+            }
+            FileChange::Remove(path) => {
+                self.stored.remove(path);
+                self.recorded.remove(path);
+            }
+            FileChange::Restamp(state) => {
+                self.stored.insert(state.path.clone(), state.clone());
+            }
+            FileChange::Unchunkable(record) => {
+                self.stored.remove(&record.state.path);
+                self.recorded
+                    .insert(record.state.path.clone(), record.clone());
+            }
+            FileChange::RestampUnchunkable(state) => {
+                if let Some(record) = self.recorded.get_mut(&state.path) {
+                    record.state = state.clone();
+                }
+            }
+        }
+    }
+}
+
 /// Reconciles one index against its worktree, keeping the [`Books`] that
 /// let a pass's reads follow what it changed.
 ///
-/// The books are loaded by the first pass, by the pass after a failed one,
-/// and by the pass that re-chunks an emptied index. Every change to the
-/// index's rows must go through this reconciler: rows changed any other way
-/// leave its books wrong, so whoever changes them builds a new one.
+/// The books and cached file/git state are loaded by the first pass, by the
+/// pass after a failed one, and by the pass that re-chunks an emptied index.
+/// Every change to the index's rows must go through this reconciler: rows
+/// changed any other way leave its books and cached tables wrong, so whoever
+/// changes them builds a new one.
 pub struct Reconciler {
     index: Index,
     cache: VectorCache,
@@ -285,6 +322,13 @@ pub struct Reconciler {
     /// The books were read whole since a pass last reported its presence,
     /// so the next pass reports [`Presence::Whole`].
     whole: bool,
+    /// The chunker fingerprint last aligned against `index` (with `model_id`).
+    aligned_chunker: Option<String>,
+    /// Cached `files` and `unchunkable` rows kept in sync with applied passes.
+    file_tables: Option<FileTables>,
+    /// Cached git tracked-path list, validated via `lstat` on `.git` and
+    /// `<git_dir>/index`.
+    git_cache: Option<scan::GitIndexCache>,
 }
 
 impl Reconciler {
@@ -303,6 +347,9 @@ impl Reconciler {
             worktree: worktree.into(),
             books: None,
             whole: true,
+            aligned_chunker: None,
+            file_tables: None,
+            git_cache: None,
         }
     }
 
@@ -339,17 +386,34 @@ impl Reconciler {
         tokens: Arc<dyn TokenCounter>,
     ) -> Result<Reconciled, Error> {
         let books = self.books.take();
-        let rechunked = self.index.align_chunker(chunker, &self.model_id).await?;
-        let (states, unchunkables) =
-            tokio::try_join!(self.index.file_states(), self.index.unchunkables())?;
-        let stored: HashMap<_, _> = states
-            .into_iter()
-            .map(|state| (state.path.clone(), state))
-            .collect();
-        let recorded: HashMap<_, _> = unchunkables
-            .into_iter()
-            .map(|record| (record.state.path.clone(), record))
-            .collect();
+        let aligned = self.aligned_chunker.take();
+        let file_tables = self.file_tables.take();
+        let git_cache = self.git_cache.take();
+
+        let rechunked =
+            if aligned.as_deref() == Some(chunker) && books.is_some() && file_tables.is_some() {
+                false
+            } else {
+                self.index.align_chunker(chunker, &self.model_id).await?
+            };
+        let tables = match file_tables {
+            Some(tables) if !rechunked => tables,
+            _ => {
+                let (states, unchunkables) =
+                    tokio::try_join!(self.index.file_states(), self.index.unchunkables())?;
+                FileTables {
+                    stored: states
+                        .into_iter()
+                        .map(|state| (state.path.clone(), state))
+                        .collect(),
+                    recorded: unchunkables
+                        .into_iter()
+                        .map(|record| (record.state.path.clone(), record))
+                        .collect(),
+                }
+            }
+        };
+        let git_cache = if rechunked { None } else { git_cache };
         let root = self.worktree.clone();
         // The books held before the pass describe the index unless the
         // alignment just emptied it; then, and without books, they are read
@@ -362,17 +426,21 @@ impl Reconciler {
                     .map(|(books, reads)| (books, reads, true)),
             }
         };
-        let (plan, books) = tokio::join!(
-            run_blocking(move || scan::plan(&root, stored, recorded, &*tokens)),
+        let (scanned, books) = tokio::join!(
+            run_blocking(move || {
+                let res = scan::plan(&root, &tables.stored, &tables.recorded, git_cache, &*tokens);
+                res.map(|(plan, cache)| (plan, tables, cache))
+            }),
             books,
         );
-        let plan = plan??;
+        let (plan, mut tables, git_cache) = scanned??;
         let (mut books, mut reads, loaded) = books?;
         self.whole |= loaded;
 
         let mut fresh = Vec::new();
         for change in &plan.changes {
             books.record(change, &mut fresh);
+            tables.apply(change);
         }
         let applied = if plan.changes.is_empty() {
             Applied::default()
@@ -476,6 +544,9 @@ impl Reconciler {
             presence
         };
         self.books = Some(books);
+        self.aligned_chunker = Some(chunker.to_owned());
+        self.file_tables = Some(tables);
+        self.git_cache = git_cache;
         Ok(Reconciled {
             report,
             changes,

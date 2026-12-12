@@ -184,6 +184,22 @@ pub struct QueryJob {
     pub reply: oneshot::Sender<Result<UnitVector, EmbedError>>,
 }
 
+/// A batch of query embeddings for one search (for example code and docs
+/// together), sent in one `u=0` request so the server embeds every task in a
+/// single forward pass. Its request runs in its own task, outside the
+/// in-flight window.
+#[derive(Debug)]
+pub struct QueriesJob {
+    /// The worktree asking; stats accumulate under it.
+    pub worktree: WorktreeId,
+    /// The `(task, query text)` pairs to embed, in order.
+    pub requests: Vec<(QueryTask, String)>,
+    /// When the job was handed to the scheduler.
+    pub enqueued: Instant,
+    /// The answers go here, in `requests` order.
+    pub reply: oneshot::Sender<Result<Vec<UnitVector>, EmbedError>>,
+}
+
 /// A search's on-the-spot document embeddings. Each chunk's vector goes
 /// to `writer`: from the job's own `u=0` request, or it got there before
 /// the job landed. A chunk in flight on an indexing request has that
@@ -264,6 +280,8 @@ pub enum SchedulerMsg {
     Enqueue(Box<Enqueue>),
     /// A query embedding job.
     Query(Box<QueryJob>),
+    /// A batched query embedding job.
+    Queries(Box<QueriesJob>),
     /// A search's on-the-spot `Documents` job.
     Documents(Box<DocumentsJob>),
     /// An indexing item's request landed; its vector is already with the
@@ -380,6 +398,18 @@ impl SchedulerHandle {
     pub async fn query(&self, job: QueryJob) -> Result<(), Closed> {
         self.tx
             .send(SchedulerMsg::Query(Box::new(job)))
+            .await
+            .map_err(|_| Closed)
+    }
+
+    /// Sends a batched query embedding job.
+    ///
+    /// # Errors
+    ///
+    /// When the scheduler is gone.
+    pub async fn queries(&self, job: QueriesJob) -> Result<(), Closed> {
+        self.tx
+            .send(SchedulerMsg::Queries(Box::new(job)))
             .await
             .map_err(|_| Closed)
     }
@@ -776,6 +806,7 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
         match msg {
             SchedulerMsg::Enqueue(enqueue) => self.on_enqueue(*enqueue),
             SchedulerMsg::Query(job) => self.on_query(*job),
+            SchedulerMsg::Queries(job) => self.on_queries(*job),
             SchedulerMsg::Documents(job) => self.on_documents(*job),
             SchedulerMsg::IndexDone { item, generation } => self.on_index_done(item, generation),
             SchedulerMsg::IndexSkipped { item, generation } => {
@@ -1569,6 +1600,65 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
                         .next()
                         .expect("one input embeds to one vector");
                     let _ = job.reply.send(Ok(vector));
+                    let _ = tx
+                        .send(SchedulerMsg::QueryDone {
+                            worktree,
+                            outcome: Ok(answered.timing),
+                        })
+                        .await;
+                }
+                Err(error) => {
+                    let refusal = error.is_input_refusal();
+                    let message = error.to_string();
+                    let _ = job.reply.send(Err(EmbedError::Model(message.clone())));
+                    let _ = tx
+                        .send(SchedulerMsg::QueryDone {
+                            worktree,
+                            outcome: Err((message, refusal)),
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    /// A batched query embedding job arrived: fail it while stopping, else send
+    /// every prompt in one `u=0` request in a task of its own, outside the
+    /// window.
+    fn on_queries(&mut self, job: QueriesJob) {
+        if job.requests.is_empty() {
+            let _ = job.reply.send(Ok(Vec::new()));
+            return;
+        }
+        if self.stopping {
+            let _ = job.reply.send(Err(self.stopping_error()));
+            return;
+        }
+        let Some(tx) = self.tx.upgrade() else {
+            let _ = job.reply.send(Err(EmbedError::SchedulerGone));
+            return;
+        };
+        let inputs: Vec<String> = job
+            .requests
+            .iter()
+            .map(|(task, text)| self.query_input.input(*task, text))
+            .collect();
+        let expected = inputs.len();
+        let embeddings = self.embeddings.clone();
+        let worktree = job.worktree;
+        self.queries_in_flight += 1;
+        tokio::spawn(async move {
+            match embeddings
+                .embed(inputs, Urgency::new(URGENCY_INTERACTIVE))
+                .await
+            {
+                Ok(answered) => {
+                    assert_eq!(
+                        answered.vectors.len(),
+                        expected,
+                        "each query input embeds to one vector"
+                    );
+                    let _ = job.reply.send(Ok(answered.vectors));
                     let _ = tx
                         .send(SchedulerMsg::QueryDone {
                             worktree,

@@ -33,8 +33,8 @@ use super::feed::{self, Feed, FeedMsg, FeederConfig};
 use super::link::{Embedding, EmbeddingState};
 use super::registry::RegistryHandle;
 use super::scheduler::{
-    DocumentsJob, EmbedError, IndexClass, QueryJob, RepoId, SchedulerHandle, SchedulerMsg,
-    Stage1Done, WorktreeId,
+    DocumentsJob, EmbedError, IndexClass, QueriesJob, QueryJob, RepoId, SchedulerHandle,
+    SchedulerMsg, Stage1Done, WorktreeId,
 };
 use super::server::ServerClient;
 use super::spelling;
@@ -2009,6 +2009,26 @@ impl EmbedService for AneHandle {
                 text,
                 enqueued: Instant::now(),
                 stamp: 0,
+                reply,
+            })))
+            .await
+            .map_err(|_| EmbedError::SchedulerGone)?;
+        rx.await.map_err(|_| EmbedError::SchedulerGone)?
+    }
+
+    async fn queries(
+        &self,
+        requests: Vec<(QueryTask, String)>,
+    ) -> Result<Vec<UnitVector>, Self::Error> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (reply, rx) = oneshot::channel();
+        self.sched
+            .send(SchedulerMsg::Queries(Box::new(QueriesJob {
+                worktree: self.worktree,
+                requests,
+                enqueued: Instant::now(),
                 reply,
             })))
             .await

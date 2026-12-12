@@ -1424,3 +1424,68 @@ fn a_resync_without_books_loads_them_whole_once() {
     assert_eq!(pass.report.reads, Reads::default());
     assert!(matches!(pass.presence, Presence::Whole(_)));
 }
+
+#[test]
+fn cached_git_and_file_state_invalidates_on_git_edit_and_rechunk() {
+    let fx = Fixture::new();
+    fx.write("a.rs", "fn alpha() { 1; }\n");
+    fx.write("b.rs", "fn beta() { 2; }\n");
+    fx.git(&["init", "-q"]);
+    fx.git(&["add", "a.rs", "b.rs"]);
+
+    // First pass populates books, aligned_chunker, file tables and git cache.
+    let first = fx.pass();
+    assert_eq!(first.report.files_scanned, 2);
+    assert_eq!(first.report.files_added, 2);
+    fx.embed(&first.pending);
+    let _synced = fx.reconcile_only();
+
+    // Warm second pass with no edits hits every cache and produces zero changes.
+    let warm = fx.reconcile_only();
+    assert_eq!(warm.report.files_scanned, 2);
+    assert_eq!(warm.report.files_changed(), 0);
+    assert_eq!(warm.report.files_restamped, 0);
+    assert_eq!(warm.report.reads, Reads::default());
+    assert_eq!(warm.changes, Some(Changes::default()));
+    assert_eq!(
+        warm.presence,
+        Presence::Changed {
+            appeared: Vec::new(),
+            vanished: Vec::new(),
+        }
+    );
+
+    // Editing a tracked file is detected immediately without touching `.git/index`.
+    fx.write("a.rs", "fn alpha() { 99; }\n");
+    let edited = fx.reconcile_only();
+    assert_eq!(edited.report.files_modified, 1);
+    assert_eq!(edited.report.files_added, 0);
+    assert_eq!(edited.report.files_removed, 0);
+
+    // Adding a file to the git index invalidates the `.git/index` stamp at once.
+    fx.write("c.rs", "fn gamma() { 3; }\n");
+    fx.git(&["add", "c.rs"]);
+    let added = fx.reconcile_only();
+    assert_eq!(added.report.files_scanned, 3);
+    assert_eq!(added.report.files_added, 1);
+    assert_eq!(fx.fts_hits("gamma"), 1);
+
+    // Removing a file from the git index invalidates the `.git/index` stamp at once.
+    fx.git(&["rm", "-q", "--cached", "b.rs"]);
+    let removed = fx.reconcile_only();
+    assert_eq!(removed.report.files_scanned, 2);
+    assert_eq!(removed.report.files_removed, 1);
+    assert_eq!(fx.fts_hits("beta"), 0);
+
+    // Changing the chunker fingerprint triggers a full rechunk and clears caches.
+    let rechunked = fx.run_chunker("chunker-v2");
+    assert!(rechunked.report.rechunked);
+    assert_eq!(rechunked.report.files_scanned, 2);
+    assert_eq!(rechunked.report.files_added, 2);
+
+    // Subsequent pass under the new chunker is warm again.
+    let warm_v2 = fx.run_chunker("chunker-v2");
+    assert!(!warm_v2.report.rechunked);
+    assert_eq!(warm_v2.report.files_changed(), 0);
+    assert_eq!(warm_v2.report.reads, Reads::default());
+}

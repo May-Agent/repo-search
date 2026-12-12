@@ -512,6 +512,111 @@ fn the_docs_query_is_embedded_only_when_docs_are_in_scope() {
 }
 
 #[test]
+fn empty_side_vectors_and_batched_queries_work_as_expected() {
+    use repo_search_core::search::EmbedService;
+
+    // A partially-indexed worktree whose code chunks have vectors but whose
+    // docs chunks have none skips the Docs query embedding when semantic-only
+    // or when BM25 finds no doc candidate.
+    let mut fixture = Fixture::new(&Vectors::None, true);
+    let code_only: Vec<_> = fixture
+        .pending
+        .iter()
+        .map(|p| (p.content_hash, document_vector(p)))
+        .collect();
+    let code_count = code_only.len() as u64;
+    block_on(fixture.cache.put_many(MODEL, code_only)).unwrap();
+    fixture.reconciliation.chunks_with_vector = code_count;
+
+    // Semantic mode: docs has 0 vectors -> only CodeRetrieval is embedded.
+    let results = fixture.search(&Request {
+        mode: Mode::Semantic,
+        ..Request::new("stack alignment children")
+    });
+    assert!(results.code.is_some());
+    assert!(results.docs.is_none());
+    assert_eq!(
+        fixture.retriever_embedder_queries(),
+        [QueryTask::CodeRetrieval]
+    );
+
+    // Hybrid mode scoped to `src` matches only code files, so the empty Docs
+    // side skips its query embedding.
+    let before = fixture.retriever_embedder_queries().len();
+    let results = fixture.search(&Request {
+        filters: Filters {
+            paths: vec!["src".to_owned()],
+            ..Filters::default()
+        },
+        ..Request::new("ComputedSignal")
+    });
+    assert!(results.code.is_some());
+    assert!(results.docs.is_none());
+    assert_eq!(
+        &fixture.retriever_embedder_queries()[before..],
+        &[QueryTask::CodeRetrieval]
+    );
+
+    // A batched EmbedService receives both CodeRetrieval and QuestionAnswering
+    // in a single `queries()` call when both sides are active.
+    struct BatchRecorder {
+        batches: Arc<Mutex<Vec<Vec<QueryTask>>>>,
+    }
+    impl EmbedService for BatchRecorder {
+        type Error = FakeError;
+        fn model_id(&self) -> &str {
+            MODEL
+        }
+        async fn query(&self, task: QueryTask, text: String) -> Result<UnitVector, FakeError> {
+            self.batches.lock().unwrap().push(vec![task]);
+            Ok(bag_of_words(&text))
+        }
+        async fn queries(
+            &self,
+            requests: Vec<(QueryTask, String)>,
+        ) -> Result<Vec<UnitVector>, FakeError> {
+            self.batches
+                .lock()
+                .unwrap()
+                .push(requests.iter().map(|(t, _)| *t).collect());
+            Ok(requests
+                .into_iter()
+                .map(|(_, text)| bag_of_words(&text))
+                .collect())
+        }
+        async fn documents(&self, _chunks: Vec<PendingChunk>) -> Result<u64, FakeError> {
+            Ok(0)
+        }
+    }
+
+    let full = Fixture::new(&Vectors::All, true);
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let (books, _) = block_on(Books::load(&full.index, &full.cache, MODEL)).unwrap();
+    let mut retriever = Retriever::new(
+        full.index.clone(),
+        full.cache.clone(),
+        BatchRecorder {
+            batches: Arc::clone(&batches),
+        },
+        PathBuf::from(full.tree.path()),
+        NonZeroUsize::new(2).unwrap(),
+        books.pairs(),
+    )
+    .unwrap();
+    let res = block_on(retriever.search(
+        &Request::new("stack alignment"),
+        full.reconciliation.clone(),
+        &Words,
+    ))
+    .unwrap();
+    assert!(res.code.is_some() && res.docs.is_some());
+    assert_eq!(
+        *batches.lock().unwrap(),
+        vec![vec![QueryTask::CodeRetrieval, QueryTask::QuestionAnswering]]
+    );
+}
+
+#[test]
 fn filters_restrict_and_drop_lists() {
     let mut fixture = Fixture::new(&Vectors::All, true);
     let query = "environment value stored under a key stack alignment";
