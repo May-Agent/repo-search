@@ -14,7 +14,9 @@ mod yaml;
 use std::borrow::Cow;
 use std::ops::Range;
 
-use super::units::{CtxFrame, Emitter, Item, LineIndex, MAX_BYTES, Span, trim_range, without_bom};
+use super::units::{
+    CtxFrame, Emitter, Item, LineIndex, MAX_BYTES, Span, join_symbol, trim_range, without_bom,
+};
 use super::{Chunk, ChunkKind, ConfigFormat, Error, FileChunker, MemberKind};
 use crate::TokenCounter;
 
@@ -133,19 +135,7 @@ impl Walker<'_> {
             }
             let start = self.entry_start(bytes.start, *floor);
             *floor = bytes.end;
-            let segments: Vec<&str> = ctx
-                .iter()
-                .filter_map(|frame| frame.symbol.as_deref())
-                .collect();
-            let symbol = if segments.is_empty() {
-                entry.segment.clone()
-            } else {
-                format!(
-                    "{}{SYMBOL_SEPARATOR}{}",
-                    segments.join(SYMBOL_SEPARATOR),
-                    entry.segment
-                )
-            };
+            let symbol = join_symbol(ctx, Some(&entry.segment), SYMBOL_SEPARATOR);
             let split = (bytes.end - start > MAX_BYTES && !entry.children.is_empty())
                 .then(|| trim_range(self.src, entry.children[0].bytes.clone()).start);
             let Some(first_child) = split else {
