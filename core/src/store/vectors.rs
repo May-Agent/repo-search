@@ -17,18 +17,30 @@
 //! spans uncommitted bytes, so the mapped file is only ever viewed one
 //! committed row at a time.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+use memmap2::MmapOptions;
 use numkong::f16;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Statement, Transaction, TransactionBehavior, params,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{StateDir, UnitVector};
 
-use super::{ContentHash, Error, ensure_version, open_conn, send_and_wait, spawn_actor};
+use super::{
+    ContentHash, Error, cached_stmt, enable_wal, ensure_version, hashes_json, open_conn,
+    send_and_wait, spawn_actor,
+};
+
+const _: () = assert!(
+    cfg!(target_endian = "little"),
+    "the fp16 file is little-endian and mapped in place"
+);
 
 /// Schema generation, part of the file names: a new version starts new cache files.
 const SCHEMA_VERSION: i64 = 1;
@@ -136,6 +148,11 @@ enum Request {
         hashes: Vec<ContentHash>,
         reply: oneshot::Sender<Result<Vec<CachedVector>, Error>>,
     },
+    SlotsFor {
+        model_id: String,
+        hashes: Vec<ContentHash>,
+        reply: oneshot::Sender<Result<Vec<CachedSlot>, Error>>,
+    },
     Cached {
         model_id: String,
         hashes: Vec<ContentHash>,
@@ -239,6 +256,22 @@ impl VectorCache {
         hashes: &[ContentHash],
     ) -> Result<Vec<CachedVector>, Error> {
         send_and_wait(&self.tx, |reply| Request::GetMany {
+            model_id: model_id.to_owned(),
+            hashes: hashes.to_vec(),
+            reply,
+        })
+        .await
+    }
+
+    /// The `(content_hash, slot)` pairs cached under `model_id` for `hashes`,
+    /// answered from SQLite alone without touching the fp16 file; misses are
+    /// absent.
+    pub(crate) async fn slots_for(
+        &self,
+        model_id: &str,
+        hashes: &[ContentHash],
+    ) -> Result<Vec<CachedSlot>, Error> {
+        send_and_wait(&self.tx, |reply| Request::SlotsFor {
             model_id: model_id.to_owned(),
             hashes: hashes.to_vec(),
             reply,
@@ -407,15 +440,30 @@ fn init(git_common_dir: &Path, dir: &Path) -> Result<Connection, Error> {
             want: SCHEMA_VERSION,
         });
     }
-    let mode: String =
-        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err(Error::NotWal(path, mode));
-    }
+    enable_wal(&conn, &path)?;
     Ok(conn)
 }
 
-fn serve(mut conn: Connection, dir: &Path, mut rx: mpsc::Receiver<Request>) {
+/// Lazily prepared statements for vector cache operations, kept alive for the
+/// lifetime of the actor's connection.
+#[derive(Default)]
+struct VectorStmts<'conn> {
+    model_row: Option<Statement<'conn>>,
+    lookup_slots: Option<Statement<'conn>>,
+    cached: Option<Statement<'conn>>,
+    insert_model: Option<Statement<'conn>>,
+    insert_vector: Option<Statement<'conn>>,
+    update_next_slot: Option<Statement<'conn>>,
+    scan: Option<Statement<'conn>>,
+    since: Option<Statement<'conn>>,
+    calibration: Option<Statement<'conn>>,
+    bounds_slots: Option<Statement<'conn>>,
+    set_calibration: Option<Statement<'conn>>,
+}
+
+fn serve(conn: Connection, dir: &Path, mut rx: mpsc::Receiver<Request>) {
+    let mut stmts = VectorStmts::default();
+    let mut write_files: HashMap<String, File> = HashMap::new();
     while let Some(request) = rx.blocking_recv() {
         match request {
             Request::GetMany {
@@ -423,21 +471,35 @@ fn serve(mut conn: Connection, dir: &Path, mut rx: mpsc::Receiver<Request>) {
                 hashes,
                 reply,
             } => {
-                let _ = reply.send(get_many(&mut conn, dir, &model_id, &hashes));
+                let _ = reply.send(get_many(&conn, &mut stmts, dir, &model_id, &hashes));
+            }
+            Request::SlotsFor {
+                model_id,
+                hashes,
+                reply,
+            } => {
+                let _ = reply.send(slots_for(&conn, &mut stmts, &model_id, &hashes));
             }
             Request::Cached {
                 model_id,
                 hashes,
                 reply,
             } => {
-                let _ = reply.send(cached(&mut conn, &model_id, &hashes));
+                let _ = reply.send(cached(&conn, &mut stmts, &model_id, &hashes));
             }
             Request::PutMany {
                 model_id,
                 vectors,
                 reply,
             } => {
-                let _ = reply.send(put_many(&mut conn, dir, &model_id, &vectors));
+                let _ = reply.send(put_many(
+                    &conn,
+                    &mut stmts,
+                    dir,
+                    &mut write_files,
+                    &model_id,
+                    &vectors,
+                ));
             }
             Request::Scan {
                 model_id,
@@ -445,30 +507,30 @@ fn serve(mut conn: Connection, dir: &Path, mut rx: mpsc::Receiver<Request>) {
                 limit,
                 reply,
             } => {
-                let _ = reply.send(scan(&conn, &model_id, after, limit));
+                let _ = reply.send(scan(&conn, &mut stmts, &model_id, after, limit));
             }
             Request::Since {
                 model_id,
                 from_slot,
                 reply,
             } => {
-                let _ = reply.send(since(&conn, &model_id, from_slot));
+                let _ = reply.send(since(&conn, &mut stmts, &model_id, from_slot));
             }
             Request::Model { model_id, reply } => {
-                let _ = reply.send(model(&conn, dir, &model_id));
+                let _ = reply.send(model(&conn, &mut stmts, dir, &model_id));
             }
             Request::Calibration { model_id, reply } => {
-                let _ = reply.send(calibration(&conn, &model_id));
+                let _ = reply.send(calibration(&conn, &mut stmts, &model_id));
             }
             Request::Bounds { model_id, reply } => {
-                let _ = reply.send(bounds(&conn, dir, &model_id));
+                let _ = reply.send(bounds(&conn, &mut stmts, dir, &model_id));
             }
             Request::SetCalibration {
                 model_id,
                 calibration,
                 reply,
             } => {
-                let _ = reply.send(set_calibration(&conn, &model_id, &calibration));
+                let _ = reply.send(set_calibration(&conn, &mut stmts, &model_id, &calibration));
             }
         }
     }
@@ -571,14 +633,18 @@ fn i64_of(value: u64) -> Result<i64, Error> {
 }
 
 /// A model's `(dim, next_slot)`.
-fn model_row(conn: &Connection, model_id: &str) -> Result<Option<(usize, u64)>, Error> {
-    let row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT dim, next_slot FROM models WHERE model_id = ?1",
-            params![model_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+fn model_row<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
+    model_id: &str,
+) -> Result<Option<(usize, u64)>, Error> {
+    let row: Option<(i64, i64)> = cached_stmt(
+        &mut stmts.model_row,
+        conn,
+        "SELECT dim, next_slot FROM models WHERE model_id = ?1",
+    )?
+    .query_row(params![model_id], |row| Ok((row.get(0)?, row.get(1)?)))
+    .optional()?;
     row.map(|(dim, next)| Ok((usize_of(dim)?, u64_of(next)?)))
         .transpose()
 }
@@ -588,91 +654,137 @@ fn row_offset(slot: u64, dim: usize) -> u64 {
     slot * dim as u64 * 2
 }
 
-/// One prepared point lookup per hash inside a single read transaction, then
-/// each hit's row read from the fp16 file.
-fn get_many(
-    conn: &mut Connection,
+/// Looks up `(content_hash, slot)` for `hashes` in one batched query.
+fn lookup_slots<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
+    model_id: &str,
+    hashes: &[ContentHash],
+) -> Result<HashMap<ContentHash, u64>, Error> {
+    if hashes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let hashes_param = hashes_json(hashes);
+    let stmt = cached_stmt(
+        &mut stmts.lookup_slots,
+        conn,
+        "SELECT content_hash, slot FROM vectors \
+         WHERE model_id = ?1 AND content_hash IN (SELECT unhex(value) FROM json_each(?2))",
+    )?;
+    let mut rows = stmt.query(params![model_id, hashes_param])?;
+    let mut found = HashMap::with_capacity(hashes.len());
+    while let Some(row) = rows.next()? {
+        found.insert(row.get::<_, ContentHash>(0)?, u64_of(row.get(1)?)?);
+    }
+    Ok(found)
+}
+
+/// Slot lookup only: one batched query against SQLite, touching no fp16 row.
+fn slots_for<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
+    model_id: &str,
+    hashes: &[ContentHash],
+) -> Result<Vec<CachedSlot>, Error> {
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let found = lookup_slots(conn, stmts, model_id, hashes)?;
+    let mut out = Vec::with_capacity(found.len());
+    for hash in hashes {
+        if let Some(&slot) = found.get(hash) {
+            out.push(CachedSlot {
+                content_hash: *hash,
+                slot,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// One batched lookup inside a single read transaction, then each hit's row
+/// read from the fp16 file.
+fn get_many<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
     dir: &Path,
     model_id: &str,
     hashes: &[ContentHash],
 ) -> Result<Vec<CachedVector>, Error> {
-    let tx = conn.transaction()?;
-    let Some((dim, _)) = model_row(&tx, model_id)? else {
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let Some((dim, _)) = model_row(conn, stmts, model_id)? else {
         return Ok(Vec::new());
     };
-    let mut slots = Vec::new();
-    {
-        let mut stmt =
-            tx.prepare("SELECT slot FROM vectors WHERE model_id = ?1 AND content_hash = ?2")?;
-        for hash in hashes {
-            if let Some(slot) = stmt
-                .query_row(params![model_id, *hash], |row| row.get::<_, i64>(0))
-                .optional()?
-            {
-                slots.push((*hash, u64_of(slot)?));
-            }
-        }
-    }
+    let found = lookup_slots(conn, stmts, model_id, hashes)?;
     tx.commit()?;
-    if slots.is_empty() {
+    if found.is_empty() {
         return Ok(Vec::new());
     }
     let file = File::open(fp16_path(dir, model_id))?;
-    slots
-        .into_iter()
-        .map(|(content_hash, slot)| {
-            let mut fp16 = vec![0; dim * 2];
-            file.read_exact_at(&mut fp16, row_offset(slot, dim))?;
-            Ok(CachedVector {
-                content_hash,
-                slot,
-                fp16: fp16.into_boxed_slice(),
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(found.len());
+    for hash in hashes {
+        let Some(&slot) = found.get(hash) else {
+            continue;
+        };
+        let mut fp16 = vec![0; dim * 2];
+        file.read_exact_at(&mut fp16, row_offset(slot, dim))?;
+        out.push(CachedVector {
+            content_hash: *hash,
+            slot,
+            fp16: fp16.into_boxed_slice(),
+        });
+    }
+    Ok(out)
 }
 
-/// Membership only: one existence probe per hash inside a single read
-/// transaction, touching no fp16 row.
-fn cached(
-    conn: &mut Connection,
+/// Membership only: one batched query against SQLite, touching no fp16 row.
+fn cached<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
     model_id: &str,
     hashes: &[ContentHash],
 ) -> Result<HashSet<ContentHash>, Error> {
-    let tx = conn.transaction()?;
-    let mut found = HashSet::with_capacity(hashes.len());
-    {
-        let mut stmt = tx.prepare(
-            "SELECT EXISTS(SELECT 1 FROM vectors WHERE model_id = ?1 AND content_hash = ?2)",
-        )?;
-        for hash in hashes {
-            if stmt.query_row(params![model_id, *hash], |row| row.get::<_, bool>(0))? {
-                found.insert(*hash);
-            }
-        }
+    if hashes.is_empty() {
+        return Ok(HashSet::new());
     }
-    tx.commit()?;
+    let hashes_param = hashes_json(hashes);
+    let stmt = cached_stmt(
+        &mut stmts.cached,
+        conn,
+        "SELECT content_hash FROM vectors \
+         WHERE model_id = ?1 AND content_hash IN (SELECT unhex(value) FROM json_each(?2))",
+    )?;
+    let found = stmt
+        .query_map(params![model_id, hashes_param], |row| row.get(0))?
+        .collect::<Result<HashSet<_>, _>>()?;
     Ok(found)
 }
 
-fn put_many(
-    conn: &mut Connection,
+fn put_many<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
     dir: &Path,
+    write_files: &mut HashMap<String, File>,
     model_id: &str,
     vectors: &[(ContentHash, UnitVector)],
 ) -> Result<(), Error> {
     let Some((_, first)) = vectors.first() else {
         return Ok(());
     };
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (dim, mut next_slot) = match model_row(&tx, model_id)? {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let (dim, mut next_slot) = match model_row(conn, stmts, model_id)? {
         Some(row) => row,
         None => {
             let dim = first.as_slice().len();
-            tx.execute(
+            cached_stmt(
+                &mut stmts.insert_model,
+                conn,
                 "INSERT INTO models (model_id, dim, next_slot) VALUES (?1, ?2, 0)",
-                params![model_id, i64_of(dim as u64)?],
-            )?;
+            )?
+            .execute(params![model_id, i64_of(dim as u64)?])?;
             (dim, 0)
         }
     };
@@ -684,44 +796,59 @@ fn put_many(
         });
     }
 
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(fp16_path(dir, model_id))?;
+    let hashes: Vec<ContentHash> = vectors.iter().map(|(h, _)| *h).collect();
+    let mut present = cached(conn, stmts, model_id, &hashes)?;
     let allocated_from = next_slot;
+    let new_capacity = vectors.len().saturating_sub(present.len()) * dim * 2;
+    let mut buf = Vec::with_capacity(new_capacity);
+    let mut fp16_row = vec![f16(0); dim];
     {
-        let mut present =
-            tx.prepare("SELECT 1 FROM vectors WHERE model_id = ?1 AND content_hash = ?2")?;
-        let mut insert =
-            tx.prepare("INSERT INTO vectors (model_id, content_hash, slot) VALUES (?1, ?2, ?3)")?;
-        let mut row = Vec::with_capacity(dim * 2);
+        let insert = cached_stmt(
+            &mut stmts.insert_vector,
+            conn,
+            "INSERT INTO vectors (model_id, content_hash, slot) VALUES (?1, ?2, ?3)",
+        )?;
         for (hash, vector) in vectors {
-            if present.exists(params![model_id, *hash])? {
+            if !present.insert(*hash) {
                 continue;
             }
-            row.clear();
-            for &x in vector.as_slice() {
-                row.extend_from_slice(&f16::from_f32(x).0.to_le_bytes());
+            numkong::cast(vector.as_slice(), &mut fp16_row)
+                .expect("vector and fp16 buffer are both dim long");
+            for x in &fp16_row {
+                buf.extend_from_slice(&x.0.to_le_bytes());
             }
-            file.write_all_at(&row, row_offset(next_slot, dim))?;
             insert.execute(params![model_id, *hash, i64_of(next_slot)?])?;
             next_slot += 1;
         }
     }
     if next_slot > allocated_from {
-        tx.execute(
-            "UPDATE models SET next_slot = ?2 WHERE model_id = ?1",
-            params![model_id, i64_of(next_slot)?],
-        )?;
+        let file = match write_files.get(model_id) {
+            Some(file) => file,
+            None => {
+                let opened = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(fp16_path(dir, model_id))?;
+                write_files.entry(model_id.to_owned()).or_insert(opened)
+            }
+        };
+        file.write_all_at(&buf, row_offset(allocated_from, dim))?;
         file.sync_data()?;
+        cached_stmt(
+            &mut stmts.update_next_slot,
+            conn,
+            "UPDATE models SET next_slot = ?2 WHERE model_id = ?1",
+        )?
+        .execute(params![model_id, i64_of(next_slot)?])?;
     }
     tx.commit()?;
     Ok(())
 }
 
-fn scan(
-    conn: &Connection,
+fn scan<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
     model_id: &str,
     after: Option<ContentHash>,
     limit: i64,
@@ -729,7 +856,9 @@ fn scan(
     // An empty blob sorts before every stored key, so `after = None` reads
     // from the first row.
     let cursor: Vec<u8> = after.map_or_else(Vec::new, |h| h.as_bytes().to_vec());
-    let mut stmt = conn.prepare(
+    let stmt = cached_stmt(
+        &mut stmts.scan,
+        conn,
         "SELECT content_hash, slot FROM vectors \
          WHERE model_id = ?1 AND content_hash > ?2 ORDER BY content_hash LIMIT ?3",
     )?;
@@ -744,8 +873,15 @@ fn scan(
     Ok(page)
 }
 
-fn since(conn: &Connection, model_id: &str, from_slot: u64) -> Result<Vec<CachedSlot>, Error> {
-    let mut stmt = conn.prepare(
+fn since<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
+    model_id: &str,
+    from_slot: u64,
+) -> Result<Vec<CachedSlot>, Error> {
+    let stmt = cached_stmt(
+        &mut stmts.since,
+        conn,
         "SELECT content_hash, slot FROM vectors \
          WHERE model_id = ?1 AND slot >= ?2 ORDER BY slot",
     )?;
@@ -760,8 +896,13 @@ fn since(conn: &Connection, model_id: &str, from_slot: u64) -> Result<Vec<Cached
     Ok(out)
 }
 
-fn model(conn: &Connection, dir: &Path, model_id: &str) -> Result<Option<ModelInfo>, Error> {
-    let Some((dim, next_slot)) = model_row(conn, model_id)? else {
+fn model<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
+    dir: &Path,
+    model_id: &str,
+) -> Result<Option<ModelInfo>, Error> {
+    let Some((dim, next_slot)) = model_row(conn, stmts, model_id)? else {
         return Ok(None);
     };
     // Slots are allocated densely and never deleted: the first unallocated
@@ -790,15 +931,26 @@ fn blob_to_f32s(blob: &[u8], dim: usize, what: &'static str) -> Result<Box<[f32]
         .collect())
 }
 
-fn calibration(conn: &Connection, model_id: &str) -> Result<Option<StoredCalibration>, Error> {
+fn calibration<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
+    model_id: &str,
+) -> Result<Option<StoredCalibration>, Error> {
     type Row = (i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<i64>);
-    let row: Option<Row> = conn
-        .query_row(
-            "SELECT dim, calib_lo, calib_hi, calib_count FROM models WHERE model_id = ?1",
-            params![model_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
+    let row: Option<Row> = cached_stmt(
+        &mut stmts.calibration,
+        conn,
+        "SELECT dim, calib_lo, calib_hi, calib_count FROM models WHERE model_id = ?1",
+    )?
+    .query_row(params![model_id], |row| {
+        Ok((
+            row.get(0)?,
+            row.get::<_, Option<Vec<u8>>>(1)?,
+            row.get::<_, Option<Vec<u8>>>(2)?,
+            row.get(3)?,
+        ))
+    })
+    .optional()?;
     let Some((dim, Some(lo), Some(hi), Some(count))) = row else {
         return Ok(None);
     };
@@ -811,35 +963,72 @@ fn calibration(conn: &Connection, model_id: &str) -> Result<Option<StoredCalibra
 }
 
 /// Bounds over every committed row of `model_id`; only slots the `vectors`
-/// table references are read.
-fn bounds(conn: &Connection, dir: &Path, model_id: &str) -> Result<StoredCalibration, Error> {
-    let Some((dim, _)) = model_row(conn, model_id)? else {
+/// table references are read, mapped read-only via `MmapRaw`.
+fn bounds<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
+    dir: &Path,
+    model_id: &str,
+) -> Result<StoredCalibration, Error> {
+    // Take the SQLite read snapshot before opening the fp16 file so every
+    // committed slot visible to this transaction was synced before mapping.
+    let _tx = conn.unchecked_transaction()?;
+    let Some((dim, _)) = model_row(conn, stmts, model_id)? else {
         return Err(Error::UnknownModel(model_id.to_owned()));
     };
     let file = File::open(fp16_path(dir, model_id))?;
-    let mut stmt = conn.prepare("SELECT slot FROM vectors WHERE model_id = ?1 ORDER BY slot")?;
+    let file_len = file.metadata()?.len();
+    let map = if file_len == 0 {
+        None
+    } else {
+        Some(MmapOptions::new().map_raw_read_only(&file)?)
+    };
+    let stmt = cached_stmt(
+        &mut stmts.bounds_slots,
+        conn,
+        "SELECT slot FROM vectors WHERE model_id = ?1 ORDER BY slot",
+    )?;
     let mut slots = stmt.query(params![model_id])?;
     let mut bounds = StoredCalibration::empty(dim);
-    let mut bytes = vec![0; dim * 2];
-    let mut row = vec![f16(0); dim];
     let mut wide = vec![0.0f32; dim];
-    while let Some(slot) = slots.next()? {
-        file.read_exact_at(&mut bytes, row_offset(u64_of(slot.get(0)?)?, dim))?;
-        for (x, c) in row.iter_mut().zip(bytes.as_chunks::<2>().0) {
-            *x = f16(u16::from_le_bytes(*c));
+    let row_bytes = dim * 2;
+    while let Some(slot_row) = slots.next()? {
+        let slot = u64_of(slot_row.get(0)?)?;
+        let start = usize::try_from(row_offset(slot, dim))
+            .map_err(|_| Error::IntRange(i128::from(row_offset(slot, dim))))?;
+        let Some(map) = &map else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("slot {slot} past empty fp16 file"),
+            )
+            .into());
+        };
+        if start + row_bytes > map.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("slot {slot} past end of fp16 file"),
+            )
+            .into());
         }
-        numkong::cast(&row, &mut wide).expect("row and buffer are both dim long");
+        // SAFETY: `slot` is a committed row referenced by `vectors`, written
+        // and synced before this read snapshot began, so its bytes stay fixed
+        // and no reference spans uncommitted bytes past `next_slot`. `f16` is
+        // a transparent little-endian `u16`, `map` is page-aligned, `start` is
+        // even, and `start + dim * 2 <= map.len()`.
+        let row = unsafe { std::slice::from_raw_parts(map.as_ptr().add(start).cast::<f16>(), dim) };
+        numkong::cast(row, &mut wide).expect("row and buffer are both dim long");
         bounds.widen(wide.iter().copied());
     }
     Ok(bounds)
 }
 
-fn set_calibration(
-    conn: &Connection,
+fn set_calibration<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut VectorStmts<'conn>,
     model_id: &str,
     calibration: &StoredCalibration,
 ) -> Result<(), Error> {
-    let Some((dim, _)) = model_row(conn, model_id)? else {
+    let Some((dim, _)) = model_row(conn, stmts, model_id)? else {
         return Err(Error::UnknownModel(model_id.to_owned()));
     };
     if calibration.count == 0 {
@@ -854,14 +1043,16 @@ fn set_calibration(
             });
         }
     }
-    conn.execute(
+    cached_stmt(
+        &mut stmts.set_calibration,
+        conn,
         "UPDATE models SET calib_lo = ?2, calib_hi = ?3, calib_count = ?4 WHERE model_id = ?1",
-        params![
-            model_id,
-            f32s_to_blob(&calibration.lo),
-            f32s_to_blob(&calibration.hi),
-            i64_of(calibration.count)?
-        ],
-    )?;
+    )?
+    .execute(params![
+        model_id,
+        f32s_to_blob(&calibration.lo),
+        f32s_to_blob(&calibration.hi),
+        i64_of(calibration.count)?
+    ])?;
     Ok(())
 }

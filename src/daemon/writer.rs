@@ -14,13 +14,13 @@ use tokio::time::Instant;
 use super::Error;
 
 /// The buffer flushes once it holds this many vectors.
-const FLUSH_VECTORS: usize = 64;
+const FLUSH_VECTORS: usize = 512;
 
 /// The buffer flushes this long after its first vector.
 const FLUSH_AFTER: Duration = Duration::from_secs(1);
 
 /// Inbox capacity of a writer.
-const INBOX: usize = 64;
+const INBOX: usize = 512;
 
 enum WriterMsg {
     Vector(ContentHash, UnitVector),

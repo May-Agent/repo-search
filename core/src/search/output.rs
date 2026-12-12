@@ -520,6 +520,9 @@ pub(super) struct Group {
 /// Where the selection stands.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Step {
+    /// More ranked chunks are needed for `side` before the next file or next
+    /// pass can be chosen.
+    NeedsRows { side: Side },
     /// The unit at `from` of the list of `side` is next and its text is unread.
     Needs { side: Side, from: usize },
     /// The budget is filled or the lists are exhausted.
@@ -549,10 +552,18 @@ pub(super) struct Selector {
     budget: usize,
     files_only: bool,
     groups: [Vec<Group>; 2],
-    /// Each side's files in rank order; built on the first advance.
-    files: [Option<Vec<FilePass>>; 2],
+    /// Each side's files in rank order; populated incrementally as chunks arrive.
+    files: [Vec<FilePass>; 2],
+    /// Maps a path to its index in `files[side]`.
+    by_path: [HashMap<String, usize>; 2],
+    /// How many entries of `lists[side]` have been folded into `files[side]`.
+    ingested: [usize; 2],
+    /// Which pass over `files[side]` is running: `0` is the first pass (one
+    /// chunk per distinct file), `1+` are subsequent passes once the list is
+    /// exhausted.
+    pass: [usize; 2],
     /// The file whose turn of the current pass is next; wraps to the first
-    /// file of the list.
+    /// file of the list on passes after the first.
     cursor: [usize; 2],
     open: [bool; 2],
     used: usize,
@@ -587,34 +598,16 @@ struct FilePass {
     group: Option<usize>,
 }
 
-/// `list` grouped by path: files in order of first (best-ranked) appearance,
-/// each with its ranked-chunk indices in rank order.
-fn file_order(list: &[RankedChunk]) -> Vec<FilePass> {
-    let mut files: Vec<FilePass> = Vec::new();
-    let mut by_path: HashMap<&str, usize> = HashMap::new();
-    for (i, chunk) in list.iter().enumerate() {
-        match by_path.get(chunk.row.path.as_str()) {
-            Some(&f) => files[f].chunks.push(i),
-            None => {
-                by_path.insert(chunk.row.path.as_str(), files.len());
-                files.push(FilePass {
-                    chunks: vec![i],
-                    taken: 0,
-                    group: None,
-                });
-            }
-        }
-    }
-    files
-}
-
 impl Selector {
     pub fn new(budget: usize, files_only: bool) -> Self {
         Self {
             budget,
             files_only,
             groups: [Vec::new(), Vec::new()],
-            files: [None, None],
+            files: [Vec::new(), Vec::new()],
+            by_path: [HashMap::new(), HashMap::new()],
+            ingested: [0; 2],
+            pass: [0; 2],
             cursor: [0; 2],
             open: [true; 2],
             used: 0,
@@ -631,9 +624,31 @@ impl Selector {
         self.left_out
     }
 
-    /// Takes chunks until the next one needs its text, the budget is filled
-    /// or the lists end. A chunk whose file changed since it was cut is
-    /// skipped.
+    fn ingest(&mut self, lists: [&[RankedChunk]; 2]) {
+        for (side, list) in lists.iter().enumerate() {
+            let start = self.ingested[side];
+            for (i, chunk) in list.iter().enumerate().skip(start) {
+                match self.by_path[side].get(chunk.row.path.as_str()) {
+                    Some(&f) => self.files[side][f].chunks.push(i),
+                    None => {
+                        let f = self.files[side].len();
+                        self.by_path[side].insert(chunk.row.path.clone(), f);
+                        self.files[side].push(FilePass {
+                            chunks: vec![i],
+                            taken: 0,
+                            group: None,
+                        });
+                    }
+                }
+            }
+            self.ingested[side] = list.len();
+        }
+    }
+
+    /// Takes chunks until more rows are needed, the next unit needs its text,
+    /// the budget is filled, or the lists end. `exhausted[side]` tells the
+    /// selector that no further chunks will be appended to `lists[side]`. A
+    /// chunk whose file changed since it was cut is skipped.
     ///
     /// # Errors
     ///
@@ -641,28 +656,27 @@ impl Selector {
     pub fn advance(
         &mut self,
         lists: [&[RankedChunk]; 2],
+        exhausted: [bool; 2],
         counter: &impl TokenCounter,
     ) -> Result<Step, ReadFailure> {
-        for (side, list) in lists.iter().enumerate() {
-            if self.files[side].is_none() {
-                self.files[side] = Some(file_order(list));
-            }
-        }
+        self.ingest(lists);
         while self.open.iter().any(|o| *o) {
             let side = self.turn;
             if !self.open[side] {
                 self.turn = 1 - side;
                 continue;
             }
-            let files = self.files[side].as_mut().expect("built above");
             if self.files_only {
                 // Files-only is a single pass: a file's unit is its path and
                 // no text is read.
-                let Some(file) = files.get(self.cursor[side]) else {
+                if self.cursor[side] >= self.files[side].len() {
+                    if !exhausted[side] {
+                        return Ok(Step::NeedsRows { side: SIDES[side] });
+                    }
                     self.open[side] = false;
                     continue;
-                };
-                let best = &lists[side][file.chunks[0]];
+                }
+                let best = &lists[side][self.files[side][self.cursor[side]].chunks[0]];
                 if let Some(&group) = self.seen[side].get(&best.row.content_hash) {
                     fold(&mut self.groups[side][group], &best.row.path);
                     self.cursor[side] += 1;
@@ -687,25 +701,49 @@ impl Selector {
                 self.turn = 1 - side;
                 continue;
             }
-            // The next file of the pass with a chunk left; a file whose
-            // chunks are all taken is skipped, and a full cycle ends the
-            // side.
-            if files.is_empty() {
-                self.open[side] = false;
-                continue;
-            }
-            let mut g = self.cursor[side];
-            for _ in 0..files.len() {
-                if files[g].taken < files[g].chunks.len() {
-                    break;
+
+            // Pass 0 visits each distinct file's first chunk in rank order.
+            // Reaching the end of currently ingested files asks for more rows
+            // before wrapping to pass 1, so later distinct files are never
+            // overtaken by an earlier file's second chunk.
+            if self.pass[side] == 0 && self.cursor[side] >= self.files[side].len() {
+                if !exhausted[side] {
+                    return Ok(Step::NeedsRows { side: SIDES[side] });
                 }
-                g = if g + 1 == files.len() { 0 } else { g + 1 };
+                if self.files[side].is_empty() {
+                    self.open[side] = false;
+                    continue;
+                }
+                self.pass[side] = 1;
+                self.cursor[side] = 0;
             }
-            if files[g].taken == files[g].chunks.len() {
-                self.open[side] = false;
-                continue;
+
+            let files = &mut self.files[side];
+            let mut g = self.cursor[side];
+            if self.pass[side] > 0 {
+                // The next file of the pass with a chunk left; a file whose
+                // chunks are all taken is skipped, and a full cycle ends the
+                // side.
+                for _ in 0..files.len() {
+                    if files[g].taken < files[g].chunks.len() {
+                        break;
+                    }
+                    g = if g + 1 == files.len() { 0 } else { g + 1 };
+                }
+                if files[g].taken == files[g].chunks.len() {
+                    self.open[side] = false;
+                    continue;
+                }
             }
             self.cursor[side] = g;
+            let file_count = files.len();
+            let next_cursor = if self.pass[side] == 0 {
+                g + 1
+            } else if g + 1 == file_count {
+                0
+            } else {
+                g + 1
+            };
             let file = &mut files[g];
             let idx = file.chunks[file.taken];
             let chunk = &lists[side][idx];
@@ -715,14 +753,11 @@ impl Selector {
             if let Some(&group) = self.seen[side].get(&chunk.row.content_hash) {
                 fold(&mut self.groups[side][group], &chunk.row.path);
                 file.taken += 1;
-                self.cursor[side] = if g + 1 == files.len() { 0 } else { g + 1 };
+                self.cursor[side] = next_cursor;
                 self.turn = 1 - side;
                 continue;
             }
-            // A file's first chunk is also charged the path; a chunk that
-            // does not fit ends the list, the chunks already taken stay.
-            let mut cost = usize::from(file.group.is_none()) * counter.count(&chunk.row.path);
-            match &chunk.text {
+            let text = match &chunk.text {
                 None => {
                     return Ok(Step::Needs {
                         side: SIDES[side],
@@ -734,15 +769,27 @@ impl Selector {
                 Some(Err(ReadError::Stale)) => {
                     self.left_out = true;
                     file.taken += 1;
-                    self.cursor[side] = if g + 1 == files.len() { 0 } else { g + 1 };
+                    self.cursor[side] = next_cursor;
                     self.turn = 1 - side;
                     continue;
                 }
                 Some(Err(ReadError::Io(failure))) => return Err(failure.clone()),
-                Some(Ok(text)) => {
-                    cost += counter.count(&chunk.label(SIDES[side])) + counter.count(text);
-                }
-            }
+                Some(Ok(text)) => text,
+            };
+            // A file's first chunk is also charged the path; a chunk that
+            // does not fit ends the list, the chunks already taken stay.
+            let path_cost = if file.group.is_none() {
+                counter.count(&chunk.row.path)
+            } else {
+                0
+            };
+            let label = chunk.label(SIDES[side]);
+            let label_cost = if label.is_empty() {
+                0
+            } else {
+                counter.count(&label)
+            };
+            let cost = path_cost + label_cost + counter.count(text);
             if self.emitted && self.used + cost > self.budget {
                 self.open[side] = false;
                 continue;
@@ -768,7 +815,7 @@ impl Selector {
             };
             self.seen[side].insert(chunk.row.content_hash, group);
             file.taken += 1;
-            self.cursor[side] = if g + 1 == files.len() { 0 } else { g + 1 };
+            self.cursor[side] = next_cursor;
             self.turn = 1 - side;
         }
         Ok(Step::Done)
@@ -846,7 +893,10 @@ mod tests {
         counter: &impl TokenCounter,
     ) -> [Vec<Group>; 2] {
         let mut selector = Selector::new(budget, files_only);
-        assert_eq!(selector.advance(lists, counter).unwrap(), Step::Done);
+        assert_eq!(
+            selector.advance(lists, [true, true], counter).unwrap(),
+            Step::Done
+        );
         selector.finish()
     }
 
@@ -1006,8 +1056,12 @@ mod tests {
         let mut selector = Selector::new(1000, false);
         let mut taken = Vec::new();
         loop {
-            match selector.advance([&code, &docs], &Words).unwrap() {
+            match selector
+                .advance([&code, &docs], [true, true], &Words)
+                .unwrap()
+            {
                 Step::Done => break,
+                Step::NeedsRows { .. } => unreachable!("lists are exhausted"),
                 Step::Needs { side, from } => {
                     taken.push((side, from));
                     let chunk = match side {
@@ -1431,8 +1485,12 @@ docs/guide.md
         let mut selector = Selector::new(8, false);
         let mut reads = Vec::new();
         loop {
-            match selector.advance([&code, &[]], &Words).unwrap() {
+            match selector
+                .advance([&code, &[]], [true, true], &Words)
+                .unwrap()
+            {
                 Step::Done => break,
+                Step::NeedsRows { .. } => unreachable!("lists are exhausted"),
                 Step::Needs { side, from } => {
                     assert_eq!(side, Side::Code);
                     reads.push(from);
@@ -1477,8 +1535,12 @@ docs/guide.md
         let mut selector = Selector::new(8, false);
         let mut reads = Vec::new();
         loop {
-            match selector.advance([&code, &[]], &Words).unwrap() {
+            match selector
+                .advance([&code, &[]], [true, true], &Words)
+                .unwrap()
+            {
                 Step::Done => break,
+                Step::NeedsRows { .. } => unreachable!("lists are exhausted"),
                 Step::Needs { from, .. } => {
                     reads.push(from);
                     code[from].text = Some(Ok("x y".to_owned()));
@@ -1541,7 +1603,12 @@ docs/guide.md
         let mut code = [ranked("a.rs", "one", "x y", 0.9)];
         code[0].text = None;
         let mut selector = Selector::new(100, true);
-        assert_eq!(selector.advance([&code, &[]], &Words).unwrap(), Step::Done);
+        assert_eq!(
+            selector
+                .advance([&code, &[]], [true, true], &Words)
+                .unwrap(),
+            Step::Done
+        );
         assert_eq!(selector.finish()[0].len(), 1);
     }
 
@@ -1559,10 +1626,17 @@ docs/guide.md
         // The second unit does not fit and ends the list: the third is never
         // reached.
         let mut selector = Selector::new(8, false);
-        assert_eq!(selector.advance([&code, &[]], &Words).unwrap(), Step::Done);
+        assert_eq!(
+            selector
+                .advance([&code, &[]], [true, true], &Words)
+                .unwrap(),
+            Step::Done
+        );
         // With room for the second, the selection reaches the third.
         let mut selector = Selector::new(100, false);
-        let failure = selector.advance([&code, &[]], &Words).unwrap_err();
+        let failure = selector
+            .advance([&code, &[]], [true, true], &Words)
+            .unwrap_err();
         assert_eq!(failure.path, "c.rs");
     }
 
@@ -1575,11 +1649,139 @@ docs/guide.md
         ];
         code[1].text = Some(Err(ReadError::Stale));
         let mut selector = Selector::new(100, false);
-        assert_eq!(selector.advance([&code, &[]], &Words).unwrap(), Step::Done);
+        assert_eq!(
+            selector
+                .advance([&code, &[]], [true, true], &Words)
+                .unwrap(),
+            Step::Done
+        );
         assert!(selector.left_out());
         let [groups, _] = selector.finish();
         let paths: Vec<&str> = groups.iter().map(|g| g.path.as_str()).collect();
         assert_eq!(paths, ["a.rs", "c.rs"]);
+    }
+
+    #[test]
+    fn path_is_counted_only_once_after_text_is_available() {
+        use std::cell::RefCell;
+
+        struct Recording(RefCell<Vec<String>>);
+        impl TokenCounter for Recording {
+            fn count(&self, text: &str) -> usize {
+                self.0.borrow_mut().push(text.to_owned());
+                text.split_whitespace().count()
+            }
+        }
+
+        let mut code = [
+            ranked("a.rs", "one", "first", 0.9),
+            ranked("a.rs", "two", "second", 0.8),
+        ];
+        code[0].text = None;
+        code[1].text = None;
+        let counter = Recording(RefCell::new(Vec::new()));
+        let mut selector = Selector::new(100, false);
+
+        assert_eq!(
+            selector
+                .advance([&code, &[]], [true, true], &counter)
+                .unwrap(),
+            Step::Needs {
+                side: Side::Code,
+                from: 0
+            }
+        );
+        assert!(
+            counter.0.borrow().is_empty(),
+            "nothing is tokenized before text is ready"
+        );
+
+        code[0].text = Some(Ok("first".to_owned()));
+        assert_eq!(
+            selector
+                .advance([&code, &[]], [true, true], &counter)
+                .unwrap(),
+            Step::Needs {
+                side: Side::Code,
+                from: 1
+            }
+        );
+        code[1].text = Some(Ok("second".to_owned()));
+        assert_eq!(
+            selector
+                .advance([&code, &[]], [true, true], &counter)
+                .unwrap(),
+            Step::Done
+        );
+        let calls = counter.0.borrow();
+        let path_calls = calls.iter().filter(|s| s.as_str() == "a.rs").count();
+        assert_eq!(
+            path_calls, 1,
+            "path counted once across both chunks: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn incremental_row_loading_matches_eager_selection() {
+        let all_code = [
+            ranked("a.rs", "one", "a", 0.9),
+            ranked("a.rs", "two", "b", 0.85),
+            ranked("b.rs", "three", "c", 0.8),
+            ranked("c.rs", "four", "d", 0.7),
+            ranked("b.rs", "five", "e", 0.6),
+        ];
+        let all_docs = [
+            doc("d.md", "H", "f", 0.5),
+            doc("d.md", "I", "g", 0.4),
+            doc("e.md", "J", "h", 0.3),
+        ];
+        for budget in [5, 11, 1000] {
+            for files_only in [false, true] {
+                let eager = select([&all_code, &all_docs], budget, files_only, &Words);
+                let mut selector = Selector::new(budget, files_only);
+                let mut loaded = [0usize, 0usize];
+                loop {
+                    let exhausted = [loaded[0] == all_code.len(), loaded[1] == all_docs.len()];
+                    match selector
+                        .advance(
+                            [&all_code[..loaded[0]], &all_docs[..loaded[1]]],
+                            exhausted,
+                            &Words,
+                        )
+                        .unwrap()
+                    {
+                        Step::Done => break,
+                        Step::NeedsRows { side } => {
+                            let s = side as usize;
+                            let cap = if s == 0 {
+                                all_code.len()
+                            } else {
+                                all_docs.len()
+                            };
+                            loaded[s] = (loaded[s] + 2).min(cap);
+                        }
+                        Step::Needs { .. } => unreachable!("texts are preloaded"),
+                    }
+                }
+                let lazy = selector.finish();
+                fn shape(groups: &[Group]) -> Vec<(&str, &[usize])> {
+                    groups
+                        .iter()
+                        .map(|g| (g.path.as_str(), g.chunks.as_slice()))
+                        .collect()
+                }
+                assert_eq!(
+                    shape(&lazy[0]),
+                    shape(&eager[0]),
+                    "code {budget} {files_only}"
+                );
+                assert_eq!(
+                    shape(&lazy[1]),
+                    shape(&eager[1]),
+                    "docs {budget} {files_only}"
+                );
+            }
+        }
     }
 
     #[test]

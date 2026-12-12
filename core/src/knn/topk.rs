@@ -1,95 +1,135 @@
 //! Bounded best-k selection with a deterministic tie-break.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 
 use crate::store::ContentHash;
 
-/// A scored row. Ordered so that the best entry is the smallest: higher score
-/// first, and on equal scores the lower content hash — a function of the
-/// index's contents, never of the order its rows were loaded in.
-#[derive(Clone, Copy, Debug)]
-struct Entry {
-    score: f32,
-    hash: ContentHash,
-    row: u32,
+/// A score comparable in a total order (higher is better).
+pub(super) trait Score: Copy {
+    fn cmp_score(self, other: Self) -> Ordering;
 }
 
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
+impl Score for i32 {
+    #[inline]
+    fn cmp_score(self, other: Self) -> Ordering {
+        self.cmp(&other)
     }
 }
-impl Eq for Entry {}
-impl PartialOrd for Entry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+
+impl Score for f32 {
+    #[inline]
+    fn cmp_score(self, other: Self) -> Ordering {
+        self.total_cmp(&other)
     }
 }
-impl Ord for Entry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .score
-            .total_cmp(&self.score)
-            .then(self.hash.cmp(&other.hash))
+
+/// Returns `true` when `a` is strictly worse than `b`: lower score is worse,
+/// and on equal scores the higher content hash is worse (so the lower content
+/// hash wins ties, independent of row numbering or load order).
+#[inline]
+fn is_worse<S: Score>(a: (S, u32), b: (S, u32), hashes: &[ContentHash]) -> bool {
+    match a.0.cmp_score(b.0) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => hashes[a.1 as usize] > hashes[b.1 as usize],
     }
 }
 
 /// The `k` best-scoring rows seen so far.
-pub(super) struct TopK {
+///
+/// Entries are compact `(score, row)` pairs (8 bytes each) stored in a binary
+/// heap with the *worst* retained entry at index 0. `hashes[row]` is only read
+/// on exact score ties, so the scan's hot path pays a single scalar comparison
+/// for rejected rows and replaces the root in place without popping.
+pub(super) struct TopK<S: Score> {
     k: usize,
-    /// A max-heap under `Entry`'s order: the worst retained entry on top.
-    heap: BinaryHeap<Entry>,
+    heap: Vec<(S, u32)>,
 }
 
-impl TopK {
+impl<S: Score> TopK<S> {
     pub(super) fn new(k: usize) -> Self {
         assert!(k > 0, "top-k needs k > 0");
         Self {
             k,
-            heap: BinaryHeap::with_capacity(k + 1),
+            heap: Vec::with_capacity(k),
         }
     }
 
-    /// `hashes[row]` keys the tie-break; it is read only for a row that can
-    /// enter the heap, so the scan's hot loop pays for it only on a real
-    /// comparison.
-    pub(super) fn push(&mut self, score: f32, row: u32, hashes: &[ContentHash]) {
-        if self.heap.len() == self.k
-            && score.total_cmp(&self.heap.peek().expect("k > 0").score) == Ordering::Less
-        {
+    /// Considers `(score, row)`. `hashes[row]` keys the tie-break and is read
+    /// only on exact score ties.
+    #[inline]
+    pub(super) fn push(&mut self, score: S, row: u32, hashes: &[ContentHash]) {
+        let candidate = (score, row);
+        if self.heap.len() < self.k {
+            let idx = self.heap.len();
+            self.heap.push(candidate);
+            self.sift_up(idx, hashes);
             return;
         }
-        self.insert(Entry {
-            score,
-            hash: hashes[row as usize],
-            row,
-        });
-    }
-
-    fn insert(&mut self, entry: Entry) {
-        if self.heap.len() < self.k {
-            self.heap.push(entry);
-        } else if entry < *self.heap.peek().expect("k > 0") {
-            self.heap.pop();
-            self.heap.push(entry);
+        let worst = self.heap[0];
+        match score.cmp_score(worst.0) {
+            Ordering::Less => return,
+            Ordering::Equal if hashes[row as usize] >= hashes[worst.1 as usize] => return,
+            _ => {}
         }
+        // Replace the root directly instead of pop + push.
+        self.heap[0] = candidate;
+        self.sift_down(0, hashes);
     }
 
-    pub(super) fn merge(mut self, other: Self) -> Self {
-        for e in other.heap {
-            self.insert(e);
+    fn sift_up(&mut self, mut idx: usize, hashes: &[ContentHash]) {
+        let entry = self.heap[idx];
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if is_worse(entry, self.heap[parent], hashes) {
+                self.heap[idx] = self.heap[parent];
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+        self.heap[idx] = entry;
+    }
+
+    fn sift_down(&mut self, mut idx: usize, hashes: &[ContentHash]) {
+        let len = self.heap.len();
+        let entry = self.heap[idx];
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let worst_child = if right < len && is_worse(self.heap[right], self.heap[left], hashes)
+            {
+                right
+            } else {
+                left
+            };
+            if is_worse(self.heap[worst_child], entry, hashes) {
+                self.heap[idx] = self.heap[worst_child];
+                idx = worst_child;
+            } else {
+                break;
+            }
+        }
+        self.heap[idx] = entry;
+    }
+
+    pub(super) fn merge(mut self, other: Self, hashes: &[ContentHash]) -> Self {
+        for (score, row) in other.heap {
+            self.push(score, row, hashes);
         }
         self
     }
 
     /// `(row, score)`, best first.
-    pub(super) fn into_best_first(self) -> Vec<(u32, f32)> {
-        self.heap
-            .into_sorted_vec()
-            .into_iter()
-            .map(|e| (e.row, e.score))
-            .collect()
+    pub(super) fn into_best_first(mut self, hashes: &[ContentHash]) -> Vec<(u32, S)> {
+        self.heap.sort_unstable_by(|a, b| {
+            b.0.cmp_score(a.0)
+                .then_with(|| hashes[a.1 as usize].cmp(&hashes[b.1 as usize]))
+        });
+        self.heap.into_iter().map(|(s, r)| (r, s)).collect()
     }
 }
 
@@ -109,10 +149,10 @@ mod tests {
     fn keeps_the_best_k_best_first() {
         let hashes = hashes(5);
         let mut top = TopK::new(3);
-        for (row, score) in [(0, 1.0), (1, 5.0), (2, 3.0), (3, 4.0), (4, 2.0)] {
+        for (row, score) in [(0, 1.0_f32), (1, 5.0), (2, 3.0), (3, 4.0), (4, 2.0)] {
             top.push(score, row, &hashes);
         }
-        assert_eq!(top.into_best_first(), [(1, 5.0), (3, 4.0), (2, 3.0)]);
+        assert_eq!(top.into_best_first(&hashes), [(1, 5.0), (3, 4.0), (2, 3.0)]);
     }
 
     #[test]
@@ -123,17 +163,17 @@ mod tests {
         let hashes = hashes(10);
         let mut top = TopK::new(2);
         for row in rows {
-            top.push(1.0, row, &hashes);
+            top.push(1_i32, row, &hashes);
         }
-        let mut want: Vec<(u32, f32)> = rows.iter().map(|&row| (row, 1.0)).collect();
+        let mut want: Vec<(u32, i32)> = rows.iter().map(|&row| (row, 1)).collect();
         want.sort_by_key(|&(row, _)| hashes[row as usize]);
         want.truncate(2);
-        assert_eq!(top.into_best_first(), want);
+        assert_eq!(top.into_best_first(&hashes), want);
     }
 
     #[test]
     fn merge_matches_one_pass_over_all_rows() {
-        let scores = [2.0, 9.0, 9.0, 1.0, 9.0, 4.0, 4.0, 0.0];
+        let scores = [2_i32, 9, 9, 1, 9, 4, 4, 0];
         let hashes = hashes(8);
         let mut whole = TopK::new(4);
         let mut left = TopK::new(4);
@@ -142,6 +182,9 @@ mod tests {
             whole.push(score, row as u32, &hashes);
             if row < 3 { &mut left } else { &mut right }.push(score, row as u32, &hashes);
         }
-        assert_eq!(left.merge(right).into_best_first(), whole.into_best_first());
+        assert_eq!(
+            left.merge(right, &hashes).into_best_first(&hashes),
+            whole.into_best_first(&hashes)
+        );
     }
 }
