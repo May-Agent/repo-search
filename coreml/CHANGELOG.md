@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.12](https://github.com/May-Agent/repo-search/compare/coreml/v0.0.11...coreml/v0.0.12) - 2026-12-12
+
+### Other
+
+- *(core,coreml,server)* [**breaking**] add len_32/len_64 Core ML buckets and true batched GPU functions
+- *(embed,daemon)* optimize ORT, Core ML, and daemon embedding pipeline
+
 ## [0.0.11](https://github.com/May-Agent/repo-search/compare/coreml/v0.0.10...coreml/v0.0.11) - 2026-11-17
 
 ### Other

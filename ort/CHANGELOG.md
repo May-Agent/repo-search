@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11](https://github.com/May-Agent/repo-search/compare/ort/v0.0.10...ort/v0.0.11) - 2026-12-12
+
+### Other
+
+- Merge pull request #265 from May-Agent/perf-onnx-trt
+- *(ort)* build text-only fp16 ONNX archive with zero-copy 5D GQA
+- add pre-tokenized binary transport between daemon and server
+- *(embed,daemon)* optimize ORT, Core ML, and daemon embedding pipeline
+
 ## [0.0.10](https://github.com/May-Agent/repo-search/compare/ort/v0.0.9...ort/v0.0.10) - 2026-11-17
 
 ### Other

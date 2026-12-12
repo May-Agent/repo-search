@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.12](https://github.com/May-Agent/repo-search/compare/core/v0.0.11...core/v0.0.12) - 2026-12-12
+
+### Other
+
+- *(core,coreml,server)* [**breaking**] add len_32/len_64 Core ML buckets and true batched GPU functions
+- Merge pull request #265 from May-Agent/perf-onnx-trt
+- *(ort)* build text-only fp16 ONNX archive with zero-copy 5D GQA
+- add pre-tokenized binary transport between daemon and server
+- *(core,daemon)* index chunk filters, cache reconciler state, and batch query embeddings
+- Merge pull request #258 from May-Agent/perf/store-knn-search
+- Merge pull request #255 from May-Agent/perf/throughput-and-latency
+- Merge pull request #257 from May-Agent/perf/embed-pipeline
+- *(core,daemon)* optimize SQLite store, vector I/O, KNN scan, and lazy retrieval
+- *(embed,daemon)* optimize ORT, Core ML, and daemon embedding pipeline
+- *(core,daemon)* streamline scan, chunking and token counting
+- *(cli,daemon)* avoid binary hashing, git spawns, and dir scans on warm searches
+
 ## [0.0.11](https://github.com/May-Agent/repo-search/compare/core/v0.0.10...core/v0.0.11) - 2026-11-17
 
 ### Other
