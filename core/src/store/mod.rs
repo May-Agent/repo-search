@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, Statement, TransactionBehavior};
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(feature = "seed")]
@@ -39,6 +39,15 @@ const QUEUE: usize = 64;
 
 /// How long a connection waits on a locked database before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// SQLite connection tuning shared by read-write and read-only connections:
+/// temporary tables in memory, a 64 MiB page cache (`-65536` KiB), and up to
+/// 256 MiB of memory-mapped I/O (`268435456` bytes).
+const COMMON_PRAGMAS: &str = "\
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -65536;
+PRAGMA mmap_size = 268435456;
+";
 
 /// Failures of either database.
 #[derive(Debug, thiserror::Error)]
@@ -172,7 +181,21 @@ async fn spawn_actor<M: Send + 'static>(
 fn open_conn(path: &Path) -> Result<Connection, Error> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.execute_batch(COMMON_PRAGMAS)?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
+}
+
+/// Switches `conn` to WAL journal mode, returning [`Error::NotWal`] if SQLite
+/// refuses. Called after schema verification so an unrecognized database is
+/// never mutated.
+fn enable_wal(conn: &Connection, path: &Path) -> Result<(), Error> {
+    let mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::NotWal(path.to_path_buf(), mode));
+    }
+    Ok(())
 }
 
 /// Opens `path` read-only with the same busy timeout: a writer serializes
@@ -180,7 +203,61 @@ fn open_conn(path: &Path) -> Result<Connection, Error> {
 fn open_read_only(path: &Path) -> Result<Connection, Error> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.execute_batch(COMMON_PRAGMAS)?;
     Ok(conn)
+}
+
+/// Lazily prepares `sql` into `slot` on `conn` once and reuses it on every
+/// subsequent call.
+pub(super) fn cached_stmt<'conn, 's>(
+    slot: &'s mut Option<Statement<'conn>>,
+    conn: &'conn Connection,
+    sql: &str,
+) -> Result<&'s mut Statement<'conn>, Error> {
+    if slot.is_none() {
+        *slot = Some(conn.prepare(sql)?);
+    }
+    Ok(slot.as_mut().expect("prepared above"))
+}
+
+/// Formats `hashes` as a JSON array of 64-character lowercase hex strings for
+/// `IN (SELECT unhex(value) FROM json_each(?))`.
+pub(super) fn hashes_json(hashes: &[ContentHash]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    // Each entry is `"` + 64 hex bytes + `"` + `,` = 67 bytes, plus `[]`.
+    let mut out = Vec::with_capacity(hashes.len() * 67 + 2);
+    out.push(b'[');
+    for (i, hash) in hashes.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'"');
+        for &byte in hash.as_bytes() {
+            out.push(HEX[(byte >> 4) as usize]);
+            out.push(HEX[(byte & 0x0f) as usize]);
+        }
+        out.push(b'"');
+    }
+    out.push(b']');
+    // Every byte pushed is ASCII (`[`, `]`, `,`, `"`, or hex digits).
+    String::from_utf8(out).expect("hex JSON is ASCII")
+}
+
+/// Formats `ids` as a JSON array of integers for `json_each(?)`.
+pub(super) fn ids_json(ids: impl IntoIterator<Item = i64>) -> String {
+    use std::fmt::Write;
+    let mut iter = ids.into_iter();
+    let (low, _) = iter.size_hint();
+    let mut out = String::with_capacity(low * 8 + 2);
+    out.push('[');
+    if let Some(first) = iter.next() {
+        let _ = write!(out, "{first}");
+        for id in iter {
+            let _ = write!(out, ",{id}");
+        }
+    }
+    out.push(']');
+    out
 }
 
 /// Brings the database to `version` if it is empty or already there.

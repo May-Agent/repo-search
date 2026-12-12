@@ -1,9 +1,9 @@
 //! The query pipeline: candidates, on-the-spot embedding, fusion, ranking,
 //! text and budget.
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -32,6 +32,43 @@ use super::{CANDIDATES, Error, Mode, ON_THE_SPOT, Request, TokenCounter};
 /// units of the list are read together so that a file shared by neighbours is
 /// read once.
 const TEXT_WINDOW: usize = 8;
+
+/// Ranked chunk rows fetched and freshness-checked per batch as the selector
+/// advances: covers the default 4000-token budget in a single round-trip while
+/// avoiding fetching and stat'ing hundreds of unreached candidates.
+const ROW_BATCH: usize = 32;
+
+/// Per-search cache of a file's freshness and text so no file is stat'ed,
+/// read, or BLAKE3-hashed twice across batches or text windows in one search.
+enum CachedFile {
+    /// `stat_matches` succeeded; bytes have not been read yet.
+    StatCurrent,
+    /// File was read from disk and verified current; holds its UTF-8 text.
+    ReadCurrent(String),
+    /// File is gone, not a regular file, or its bytes no longer match.
+    Stale,
+}
+
+type FileCache = HashMap<String, CachedFile>;
+
+/// Candidates not yet checked for freshness and handed to [`Selector`].
+enum PendingSide {
+    /// Ordinary query without symbol promotion: fused ids fetched lazily in
+    /// batches from SQLite.
+    Unfetched { fused: Vec<Fused>, next: usize },
+    /// Query with symbol promotion: all rows fetched and reordered by
+    /// `place_definitions`, drained lazily for freshness checks.
+    Ordered(VecDeque<RankedChunk>),
+}
+
+impl PendingSide {
+    fn is_exhausted(&self) -> bool {
+        match self {
+            Self::Unfetched { fused, next } => *next >= fused.len(),
+            Self::Ordered(chunks) => chunks.is_empty(),
+        }
+    }
+}
 
 /// Member kinds that never define their symbol: an `impl` block names a type
 /// without defining it.
@@ -178,10 +215,13 @@ impl<S: EmbedService> Retriever<S> {
 
         // Lexical candidates without a vector are embedded now, so the vector
         // channel does not miss the chunks BM25 found.
+        let mut file_cache = FileCache::new();
         let mut embedded = 0;
         if use_vector && use_bm25 && reconciliation.chunks_with_vector < reconciliation.chunks_total
         {
-            embedded = self.embed_on_the_spot(&bm25_lists, &model).await?;
+            embedded = self
+                .embed_on_the_spot(&bm25_lists, &model, &mut file_cache)
+                .await?;
         }
 
         let (vector_code, vector_docs) = tokio::join!(
@@ -193,15 +233,46 @@ impl<S: EmbedService> Retriever<S> {
             fuse(&bm25_lists[1], &vector_docs?),
         ];
 
-        let mut ranked = self.rank(fused, terms.symbols()).await?;
-        let changed = self.leave_out_changed(&mut ranked).await?;
+        let mut pending = if terms.symbols().is_empty() {
+            let [code, docs] = fused;
+            [
+                PendingSide::Unfetched {
+                    fused: code,
+                    next: 0,
+                },
+                PendingSide::Unfetched {
+                    fused: docs,
+                    next: 0,
+                },
+            ]
+        } else {
+            let [code, docs] = self.rank_with_symbols(fused, terms.symbols()).await?;
+            [
+                PendingSide::Ordered(VecDeque::from(code)),
+                PendingSide::Ordered(VecDeque::from(docs)),
+            ]
+        };
+        let mut ranked: [Vec<RankedChunk>; 2] = [Vec::new(), Vec::new()];
+        let mut changed = false;
 
         let mut selector = Selector::new(request.budget, request.files_only);
         loop {
-            match selector.advance([&ranked[0], &ranked[1]], counter)? {
+            let exhausted = [pending[0].is_exhausted(), pending[1].is_exhausted()];
+            match selector.advance([&ranked[0], &ranked[1]], exhausted, counter)? {
                 Step::Done => break,
+                Step::NeedsRows { side } => {
+                    let s = side as usize;
+                    self.load_row_batch(
+                        &mut pending[s],
+                        &mut ranked[s],
+                        &mut file_cache,
+                        &mut changed,
+                    )
+                    .await?;
+                }
                 Step::Needs { side, from } => {
-                    self.read_window(&mut ranked[side as usize], from).await?;
+                    self.read_window(&mut ranked[side as usize], from, &mut file_cache)
+                        .await?;
                 }
             }
         }
@@ -245,6 +316,7 @@ impl<S: EmbedService> Retriever<S> {
         &self,
         bm25_lists: &[Vec<ChunkId>; 2],
         model: &str,
+        file_cache: &mut FileCache,
     ) -> Result<u64, Error<S::Error>> {
         let mut missing: Vec<ChunkRow> = Vec::new();
         let mut seen: HashSet<ContentHash> = HashSet::new();
@@ -278,7 +350,7 @@ impl<S: EmbedService> Retriever<S> {
         if missing.is_empty() {
             return Ok(0);
         }
-        let texts = read_texts::<S::Error>(&self.worktree, missing.clone()).await?;
+        let texts = read_texts::<S::Error>(&self.worktree, missing.clone(), file_cache).await?;
         let pending: Vec<PendingChunk> = missing
             .iter()
             .zip(texts)
@@ -308,7 +380,7 @@ impl<S: EmbedService> Retriever<S> {
             .documents(pending)
             .await
             .map_err(Error::Embed)?;
-        let stored = self.cache.get_many(model, &hashes).await?;
+        let stored = self.cache.slots_for(model, &hashes).await?;
         // A refused input keeps no vector: the stored set can be smaller
         // than the requested one, and those chunks simply do not match.
         // Each vector is loaded on every side the worktree holds its hash on.
@@ -384,7 +456,7 @@ impl<S: EmbedService> Retriever<S> {
     /// Loads the rows of the fused chunks and places definitions of the
     /// symbols the query names (see [`place_definitions`]). Texts stay
     /// unread until the selection reaches them.
-    async fn rank(
+    async fn rank_with_symbols(
         &self,
         fused: [Vec<Fused>; 2],
         symbols: &[SymbolName],
@@ -414,6 +486,12 @@ impl<S: EmbedService> Retriever<S> {
                 .collect();
             let ids: Vec<ChunkId> = list.iter().map(|c| c.row.id).collect();
             for symbol in symbols {
+                // `place_definitions` is a no-op unless the list holds at least
+                // one definition of `symbol`, so skip the FTS query otherwise
+                // (notably always on the docs side).
+                if !list.iter().any(|c| is_definition(c, symbol)) {
+                    continue;
+                }
                 let mentions: HashSet<ChunkId> = match symbol.mention_expr() {
                     Some(expr) => self
                         .index
@@ -429,55 +507,125 @@ impl<S: EmbedService> Retriever<S> {
         Ok(lists)
     }
 
-    /// Leaves out of both lists every chunk whose file no longer has the
-    /// bytes the chunk was cut from: the file's stat is compared with the
-    /// one recorded, and a file whose stat moved is read and its hash
-    /// compared, as reconcile does. Returns whether any file was left out.
-    /// Texts are still read lazily; [`read_text`] checks each again.
-    async fn leave_out_changed(
+    /// Loads the next batch of ranked chunks from `pending`, leaves out any
+    /// whose file no longer holds the bytes the chunk was cut from (caching
+    /// each file's freshness and bytes in `file_cache`), and appends the
+    /// current ones to `ranked`.
+    async fn load_row_batch(
         &self,
-        ranked: &mut [Vec<RankedChunk>; 2],
-    ) -> Result<bool, Error<S::Error>> {
-        // One `chunks` read loaded every ranked row, so all rows of a path
-        // carry the same recorded state.
-        let files: HashMap<String, FileState> = ranked
-            .iter()
-            .flatten()
-            .map(|chunk| (chunk.row.path.clone(), chunk.row.file.clone()))
-            .collect();
-        let root = self.worktree.clone();
-        let changed = run_blocking::<_, S::Error>(move || {
-            let mut changed = HashSet::new();
-            for file in files.into_values() {
-                if !is_current(&root, &file)? {
-                    changed.insert(file.path);
+        pending: &mut PendingSide,
+        ranked: &mut Vec<RankedChunk>,
+        file_cache: &mut FileCache,
+        changed: &mut bool,
+    ) -> Result<(), Error<S::Error>> {
+        let candidates: Vec<RankedChunk> = match pending {
+            PendingSide::Unfetched { fused, next } => {
+                let end = (*next + ROW_BATCH).min(fused.len());
+                let slice = &fused[*next..end];
+                *next = end;
+                if slice.is_empty() {
+                    return Ok(());
                 }
+                let ids: Vec<ChunkId> = slice.iter().map(|f| f.id).collect();
+                let mut rows: HashMap<ChunkId, ChunkRow> = self
+                    .index
+                    .chunks(ids)
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.id, row))
+                    .collect();
+                slice
+                    .iter()
+                    .filter_map(|f| {
+                        Some(RankedChunk {
+                            row: rows.remove(&f.id)?,
+                            score: f.score,
+                            channels: f.channels.clone(),
+                            text: None,
+                        })
+                    })
+                    .collect()
             }
-            Ok::<_, ReadFailure>(changed)
-        })
-        .await??;
-        if changed.is_empty() {
-            return Ok(false);
+            PendingSide::Ordered(queue) => {
+                let take = ROW_BATCH.min(queue.len());
+                queue.drain(..take).collect()
+            }
+        };
+        if candidates.is_empty() {
+            return Ok(());
         }
-        for list in ranked.iter_mut() {
-            list.retain(|chunk| !changed.contains(&chunk.row.path));
+
+        // Only stat/hash files not already checked earlier in this search.
+        let mut to_check: HashMap<String, FileState> = HashMap::new();
+        for chunk in &candidates {
+            if !file_cache.contains_key(&chunk.row.path) && !to_check.contains_key(&chunk.row.path)
+            {
+                to_check.insert(chunk.row.path.clone(), chunk.row.file.clone());
+            }
         }
-        Ok(true)
+        if !to_check.is_empty() {
+            let root = self.worktree.clone();
+            let checked = run_blocking::<_, S::Error>(move || {
+                let mut results = Vec::with_capacity(to_check.len());
+                for (path, file) in to_check {
+                    let state = check_current(&root, &file)?;
+                    results.push((path, state));
+                }
+                Ok::<_, ReadFailure>(results)
+            })
+            .await??;
+            for (path, state) in checked {
+                file_cache.insert(path, state);
+            }
+        }
+        for chunk in candidates {
+            match file_cache.get(&chunk.row.path) {
+                Some(CachedFile::Stale) => *changed = true,
+                Some(CachedFile::StatCurrent | CachedFile::ReadCurrent(_)) => ranked.push(chunk),
+                None => unreachable!("every candidate's file was checked above"),
+            }
+        }
+        Ok(())
     }
 
-    /// Reads the texts of the units from `from` on in the next window of
-    /// `list`. A failure to read one unit is kept with it: it is an error
-    /// only if the selection reaches that unit.
+    /// Reads the texts of the unread units from `from` on in the next window
+    /// of `list`, reusing files already read earlier in this search. A failure
+    /// to read one unit is kept with it: it is an error only if the selection
+    /// reaches that unit.
     async fn read_window(
         &self,
         list: &mut [RankedChunk],
         from: usize,
+        file_cache: &mut FileCache,
     ) -> Result<(), Error<S::Error>> {
         let window = from..list.len().min(from + TEXT_WINDOW);
-        let rows = list[window.clone()].iter().map(|c| c.row.clone()).collect();
-        let texts = read_texts::<S::Error>(&self.worktree, rows).await?;
-        for (chunk, text) in list[window].iter_mut().zip(texts) {
-            chunk.text = Some(text);
+        let unread: Vec<usize> = window.filter(|&i| list[i].text.is_none()).collect();
+        if unread.is_empty() {
+            return Ok(());
+        }
+        // Fast path: every unread chunk's file is already in memory or known
+        // stale, so rebuild directly without spawning a blocking thread.
+        let all_ready = unread.iter().all(|&i| {
+            matches!(
+                file_cache.get(&list[i].row.path),
+                Some(CachedFile::ReadCurrent(_) | CachedFile::Stale)
+            )
+        });
+        if all_ready {
+            for i in unread {
+                let text = match file_cache.get(&list[i].row.path) {
+                    Some(CachedFile::ReadCurrent(src)) => Ok(rebuild_row_text(src, &list[i].row)),
+                    Some(CachedFile::Stale) => Err(ReadError::Stale),
+                    _ => unreachable!("checked all_ready above"),
+                };
+                list[i].text = Some(text);
+            }
+            return Ok(());
+        }
+        let rows: Vec<ChunkRow> = unread.iter().map(|&i| list[i].row.clone()).collect();
+        let texts = read_texts::<S::Error>(&self.worktree, rows, file_cache).await?;
+        for (i, text) in unread.into_iter().zip(texts) {
+            list[i].text = Some(text);
         }
         Ok(())
     }
@@ -545,75 +693,122 @@ async fn bm25<E: std::error::Error + 'static>(
     }
 }
 
+/// Rebuilds `row`'s text from `src`, which was verified to hold the bytes
+/// `row` was cut from.
+fn rebuild_row_text(src: &str, row: &ChunkRow) -> String {
+    crate::chunk::rebuild_text(src, row.members.iter().map(|m| (m.bytes.clone(), m.emit)))
+        .expect("a file with the bytes it was chunked from holds its chunks' ranges")
+}
+
 /// The text of each of `rows` in order, read from the working tree on a
-/// worker thread. A row whose file no longer has the bytes the row was cut
-/// from is [`ReadError::Stale`]; a row that cannot be read has its own
-/// error.
+/// worker thread, reusing and updating `file_cache`. A row whose file no
+/// longer has the bytes the row was cut from is [`ReadError::Stale`]; a row
+/// that cannot be read has its own error.
 async fn read_texts<E: std::error::Error + 'static>(
     root: &Path,
     rows: Vec<ChunkRow>,
+    file_cache: &mut FileCache,
 ) -> Result<Vec<Result<String, ReadError>>, Error<E>> {
     let root = root.to_path_buf();
-    run_blocking(move || {
-        let mut files: HashMap<&str, Option<(ContentHash, Option<String>)>> = HashMap::new();
-        rows.iter()
-            .map(|row| read_text(&root, row, &mut files))
-            .collect()
+    let mut cache = std::mem::take(file_cache);
+    let (texts, cache) = run_blocking(move || {
+        let texts = rows
+            .iter()
+            .map(|row| read_text(&root, row, &mut cache))
+            .collect();
+        (texts, cache)
     })
-    .await
+    .await?;
+    *file_cache = cache;
+    Ok(texts)
 }
 
-/// `row`'s text, rebuilt from its file read once per path into `files` —
-/// the file's hash and, when UTF-8, its text; `None` when it is gone —
-/// provided the file's bytes hash as when the row was cut.
-fn read_text<'a>(
-    root: &Path,
-    row: &'a ChunkRow,
-    files: &mut HashMap<&'a str, Option<(ContentHash, Option<String>)>>,
-) -> Result<String, ReadError> {
-    if !files.contains_key(row.path.as_str()) {
-        let read = match fs::read(root.join(&row.path)) {
-            Ok(bytes) => Some((ContentHash::of_file(&bytes), String::from_utf8(bytes).ok())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(ReadError::Io(ReadFailure::new(&row.path, &e))),
-        };
-        files.insert(&row.path, read);
+/// `row`'s text, rebuilt from its file cached once per path in `cache`.
+/// Checks `stat_matches` on the open descriptor before running full-file
+/// BLAKE3 hashing when the file's mtime, size and inode still match `row.file`.
+fn read_text(root: &Path, row: &ChunkRow, cache: &mut FileCache) -> Result<String, ReadError> {
+    if let Some(entry) = cache.get(&row.path) {
+        match entry {
+            CachedFile::ReadCurrent(src) => return Ok(rebuild_row_text(src, row)),
+            CachedFile::Stale => return Err(ReadError::Stale),
+            CachedFile::StatCurrent => {}
+        }
     }
-    let Some((hash, src)) = &files[row.path.as_str()] else {
-        return Err(ReadError::Stale);
+    let full = root.join(&row.path);
+    let mut file = match File::open(&full) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            cache.insert(row.path.clone(), CachedFile::Stale);
+            return Err(ReadError::Stale);
+        }
+        Err(e) => return Err(ReadError::Io(ReadFailure::new(&row.path, &e))),
     };
-    if *hash != row.file.content_hash {
+    let initial_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_len);
+    if let Err(e) = file.read_to_end(&mut bytes) {
+        return Err(ReadError::Io(ReadFailure::new(&row.path, &e)));
+    }
+    let meta = file
+        .metadata()
+        .map_err(|e| ReadError::Io(ReadFailure::new(&row.path, &e)))?;
+    if !meta.is_file() {
+        cache.insert(row.path.clone(), CachedFile::Stale);
+        return Err(ReadError::Stale);
+    }
+    // Check `stat_matches` on the open fd after reading: if mtime, inode and
+    // size still match the indexed `FileState`, skip full-file BLAKE3 hashing.
+    if row.file.stat_matches(&meta) && bytes.len() as u64 == row.file.size {
+        if let Ok(src) = String::from_utf8(bytes)
+            && let Some(text) = crate::chunk::rebuild_text(
+                &src,
+                row.members.iter().map(|m| (m.bytes.clone(), m.emit)),
+            )
+        {
+            cache.insert(row.path.clone(), CachedFile::ReadCurrent(src));
+            return Ok(text);
+        }
+        cache.insert(row.path.clone(), CachedFile::Stale);
+        return Err(ReadError::Stale);
+    }
+    if ContentHash::of_file(&bytes) != row.file.content_hash {
+        cache.insert(row.path.clone(), CachedFile::Stale);
         return Err(ReadError::Stale);
     }
     // The bytes the row was cut from: they decoded and held its ranges.
-    let src = src
-        .as_deref()
-        .expect("a file with the bytes it was chunked from is UTF-8");
-    Ok(
-        crate::chunk::rebuild_text(src, row.members.iter().map(|m| (m.bytes.clone(), m.emit)))
-            .expect("a file with the bytes it was chunked from holds its chunks' ranges"),
-    )
+    let src = String::from_utf8(bytes).expect("a file with the bytes it was chunked from is UTF-8");
+    let text = rebuild_row_text(&src, row);
+    cache.insert(row.path.clone(), CachedFile::ReadCurrent(src));
+    Ok(text)
 }
 
-/// Whether `file` still has the bytes it was indexed with: its stat is the
-/// one recorded, or it is still a regular file whose bytes hash as
-/// recorded.
-fn is_current(root: &Path, file: &FileState) -> Result<bool, ReadFailure> {
+/// Checks whether `file` still has the bytes it was indexed with: its stat is
+/// the one recorded (`StatCurrent`), or it is still a regular file whose bytes
+/// hash as recorded (`ReadCurrent`, retaining the text so `read_text` never
+/// re-reads or re-hashes it).
+fn check_current(root: &Path, file: &FileState) -> Result<CachedFile, ReadFailure> {
     let path = root.join(&file.path);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CachedFile::Stale),
         Err(e) => return Err(ReadFailure::new(&file.path, &e)),
     };
     if !meta.is_file() {
-        return Ok(false);
+        return Ok(CachedFile::Stale);
     }
     if file.stat_matches(&meta) {
-        return Ok(true);
+        return Ok(CachedFile::StatCurrent);
     }
     match fs::read(&path) {
-        Ok(bytes) => Ok(ContentHash::of_file(&bytes) == file.content_hash),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(bytes) => {
+            if ContentHash::of_file(&bytes) == file.content_hash {
+                let src = String::from_utf8(bytes)
+                    .expect("a file with the bytes it was chunked from is UTF-8");
+                Ok(CachedFile::ReadCurrent(src))
+            } else {
+                Ok(CachedFile::Stale)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(CachedFile::Stale),
         Err(e) => Err(ReadFailure::new(&file.path, &e)),
     }
 }

@@ -1,4 +1,4 @@
-SELECT c.id FROM fts JOIN chunks c ON c.id = fts.rowid
+SELECT rowid FROM fts
 WHERE fts MATCH :query
-    AND c.id IN (SELECT value FROM json_each(:ids))
-ORDER BY c.id
+    AND rowid IN (SELECT value FROM json_each(:ids))
+ORDER BY rowid

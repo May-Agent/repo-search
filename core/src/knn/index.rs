@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::thread;
 
 use numkong::{Dot, f16};
 
 use crate::UnitVector;
+use crate::qos::{QosClass, set_current_thread};
 use crate::store::ContentHash;
 
 use super::calibration::Calibration;
@@ -15,7 +17,11 @@ use super::fp16::Fp16File;
 use super::mask::RowMask;
 use super::topk::TopK;
 use super::{Error, FIRST_PASS, RESULTS};
-use crate::qos::{QosClass, set_current_thread};
+
+/// Minimum admitted rows before spawning parallel scan threads beats scanning
+/// directly on the calling thread (each thread spawn + QoS syscall costs ~20µs,
+/// while scanning 4096 int8 rows takes roughly the same order of magnitude).
+const PARALLEL_THRESHOLD: usize = 4096;
 
 /// Int8 codes of distinct content hashes, searchable by cosine similarity.
 ///
@@ -30,7 +36,7 @@ pub struct KnnIndex {
     hashes: Vec<ContentHash>,
     slots: Vec<u64>,
     rows: HashMap<ContentHash, u32>,
-    file: Fp16File,
+    file: Arc<RwLock<Fp16File>>,
 }
 
 impl KnnIndex {
@@ -49,19 +55,32 @@ impl KnnIndex {
         file: &Path,
         rows: impl IntoIterator<Item = (ContentHash, u64)>,
     ) -> Result<Self, Error> {
-        let file = Fp16File::open(file, calibration.dim())?;
-        let mut index = Self {
+        let file = Arc::new(RwLock::new(Fp16File::open(file, calibration.dim())?));
+        let mut index = Self::empty_with_file(calibration, file);
+        index.insert_many(rows)?;
+        Ok(index)
+    }
+
+    /// Builds two empty indexes (e.g. code and docs) sharing one read-only
+    /// [`Fp16File`] mapping so the model's `.f16` file is opened and mapped
+    /// once.
+    pub(crate) fn build_pair(calibration: Calibration, file: &Path) -> Result<[Self; 2], Error> {
+        let shared = Arc::new(RwLock::new(Fp16File::open(file, calibration.dim())?));
+        Ok([
+            Self::empty_with_file(calibration.clone(), Arc::clone(&shared)),
+            Self::empty_with_file(calibration, shared),
+        ])
+    }
+
+    fn empty_with_file(calibration: Calibration, file: Arc<RwLock<Fp16File>>) -> Self {
+        Self {
             calibration,
             codes: Vec::new(),
             hashes: Vec::new(),
             slots: Vec::new(),
             rows: HashMap::new(),
             file,
-        };
-        for (hash, slot) in rows {
-            index.insert(hash, slot)?;
         }
-        Ok(index)
     }
 
     /// The number of indexed rows.
@@ -94,17 +113,67 @@ impl KnnIndex {
     /// When `hash` is already indexed: rows are distinct content hashes.
     pub fn insert(&mut self, hash: ContentHash, slot: u64) -> Result<(), Error> {
         assert!(!self.rows.contains_key(&hash), "{hash} is already indexed");
-        self.file.cover(slot)?;
+        self.ensure_covered(slot)?;
         let dim = self.calibration.dim();
-        let start = self.codes.len();
-        self.codes.resize(start + dim, 0);
+        let mut wide = vec![0.0f32; dim];
+        let file = self.file.read().expect("fp16 lock poisoned");
+        self.codes.reserve(dim);
         self.calibration
-            .encode(self.file.row(slot), &mut self.codes[start..]);
+            .encode_push(file.row(slot), &mut wide, &mut self.codes);
         let row = u32::try_from(self.hashes.len()).expect("fewer than 2^32 rows");
         self.hashes.push(hash);
         self.slots.push(slot);
         self.rows.insert(hash, row);
         Ok(())
+    }
+
+    /// Adds every `(hash, slot)` pair in `rows`, reserving storage once,
+    /// remapping the fp16 file at most once for the batch, and reusing a
+    /// single fp32 conversion buffer.
+    pub(crate) fn insert_many(
+        &mut self,
+        rows: impl IntoIterator<Item = (ContentHash, u64)>,
+    ) -> Result<(), Error> {
+        let iter = rows.into_iter();
+        let (low, _) = iter.size_hint();
+        let batch: Vec<(ContentHash, u64)> = if low > 0 {
+            let mut v = Vec::with_capacity(low);
+            v.extend(iter);
+            v
+        } else {
+            iter.collect()
+        };
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if let Some(max_slot) = batch.iter().map(|&(_, slot)| slot).max() {
+            self.ensure_covered(max_slot)?;
+        }
+        let dim = self.calibration.dim();
+        self.codes.reserve(batch.len() * dim);
+        self.hashes.reserve(batch.len());
+        self.slots.reserve(batch.len());
+        self.rows.reserve(batch.len());
+
+        let mut wide = vec![0.0f32; dim];
+        let file = self.file.read().expect("fp16 lock poisoned");
+        for (hash, slot) in batch {
+            assert!(!self.rows.contains_key(&hash), "{hash} is already indexed");
+            self.calibration
+                .encode_push(file.row(slot), &mut wide, &mut self.codes);
+            let row = u32::try_from(self.hashes.len()).expect("fewer than 2^32 rows");
+            self.hashes.push(hash);
+            self.slots.push(slot);
+            self.rows.insert(hash, row);
+        }
+        Ok(())
+    }
+
+    fn ensure_covered(&self, slot: u64) -> Result<(), Error> {
+        if self.file.read().expect("fp16 lock poisoned").has_row(slot) {
+            return Ok(());
+        }
+        self.file.write().expect("fp16 lock poisoned").cover(slot)
     }
 
     /// Removes `hash`, returning whether it was indexed. The last row moves
@@ -148,10 +217,11 @@ impl KnnIndex {
     /// scanned and returned; without one the whole index is.
     ///
     /// The query is quantized and every admitted code scanned on `threads`
-    /// threads (the calling thread when 1), each keeping its [`FIRST_PASS`]
-    /// best; the merged candidates are re-ranked with the fp16 rows. Equal
-    /// scores resolve to the lower content hash, so the result depends
-    /// neither on `threads` nor on the order rows were loaded in.
+    /// threads (the calling thread when 1 or below the parallel cutoff), each
+    /// keeping its [`FIRST_PASS`] best; the merged candidates are re-ranked
+    /// with the fp16 rows. Equal scores resolve to the lower content hash, so
+    /// the result depends neither on `threads` nor on the order rows were
+    /// loaded in.
     ///
     /// # Panics
     ///
@@ -169,35 +239,58 @@ impl KnnIndex {
             assert_eq!(mask.rows(), self.len(), "the mask spans another row count");
         }
         let dim = self.calibration.dim();
+        assert_eq!(query.as_slice().len(), dim, "query dimension");
+        let admitted = match mask {
+            Some(m) => m.count(),
+            None => self.hashes.len(),
+        };
+        if admitted == 0 {
+            return Vec::new();
+        }
+
         let mut weights = vec![0i8; dim];
         self.calibration.query_weights(query, &mut weights);
 
-        let first_pass = self.first_pass(&weights, threads, mask);
+        let first_pass = self.first_pass(&weights, threads, mask, admitted);
 
-        let query16: Vec<f16> = query.as_slice().iter().map(|&x| f16::from_f32(x)).collect();
+        let mut query16 = vec![f16(0); dim];
+        numkong::cast(query.as_slice(), &mut query16).expect("same dimension");
         let mut best = TopK::new(RESULTS);
-        for (row, _) in first_pass.into_best_first() {
-            let fp16 = self.file.row(self.slots[row as usize]);
-            best.push(
-                f16::dot(fp16, &query16).expect("same dimension"),
-                row,
-                &self.hashes,
-            );
+        {
+            let file = self.file.read().expect("fp16 lock poisoned");
+            for (row, _) in first_pass.into_best_first(&self.hashes) {
+                let fp16 = file.row(self.slots[row as usize]);
+                best.push(
+                    f16::dot(fp16, &query16).expect("same dimension"),
+                    row,
+                    &self.hashes,
+                );
+            }
         }
-        best.into_best_first()
+        best.into_best_first(&self.hashes)
             .into_iter()
             .map(|(row, score)| (self.hashes[row as usize], score))
             .collect()
     }
 
-    fn first_pass(&self, weights: &[i8], threads: usize, mask: Option<&RowMask>) -> TopK {
+    fn first_pass(
+        &self,
+        weights: &[i8],
+        threads: usize,
+        mask: Option<&RowMask>,
+        admitted: usize,
+    ) -> TopK<i32> {
         let rows = self.hashes.len();
-        if threads == 1 {
+        if threads == 1 || admitted < PARALLEL_THRESHOLD {
             return self.scan(weights, 0..rows, mask);
         }
-        let per_thread = rows.div_ceil(threads);
+        let workers = threads.min((admitted / (PARALLEL_THRESHOLD / 2)).max(1));
+        if workers == 1 {
+            return self.scan(weights, 0..rows, mask);
+        }
+        let per_thread = rows.div_ceil(workers);
         thread::scope(|scope| {
-            (0..threads)
+            (0..workers)
                 .map(|t| {
                     let range = (t * per_thread).min(rows)..((t + 1) * per_thread).min(rows);
                     scope.spawn(move || {
@@ -208,21 +301,27 @@ impl KnnIndex {
                 .collect::<Vec<_>>()
                 .into_iter()
                 .map(|h| h.join().expect("scan thread panicked"))
-                .reduce(TopK::merge)
-                .expect("threads > 0")
+                .reduce(|a, b| a.merge(b, &self.hashes))
+                .expect("workers > 0")
         })
     }
 
-    fn scan(&self, weights: &[i8], rows: Range<usize>, mask: Option<&RowMask>) -> TopK {
+    fn scan(&self, weights: &[i8], rows: Range<usize>, mask: Option<&RowMask>) -> TopK<i32> {
         let dim = self.calibration.dim();
         let mut top = TopK::new(FIRST_PASS);
-        for row in rows {
-            if mask.is_some_and(|m| !m.contains(row)) {
-                continue;
+        if let Some(m) = mask {
+            for row in m.iter_range(rows) {
+                let codes = &self.codes[row * dim..(row + 1) * dim];
+                let score = i8::dot(codes, weights).expect("same dimension");
+                top.push(score, row as u32, &self.hashes);
             }
-            let codes = &self.codes[row * dim..(row + 1) * dim];
-            let score = i8::dot(codes, weights).expect("same dimension");
-            top.push(score as f32, row as u32, &self.hashes);
+        } else {
+            let start = rows.start;
+            let slice = &self.codes[start * dim..rows.end * dim];
+            for (offset, codes) in slice.chunks_exact(dim).enumerate() {
+                let score = i8::dot(codes, weights).expect("same dimension");
+                top.push(score, (start + offset) as u32, &self.hashes);
+            }
         }
         top
     }

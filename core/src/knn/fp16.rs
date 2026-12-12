@@ -58,6 +58,11 @@ impl Fp16File {
             .map_or(0, |m| (m.len() / (self.dim * 2)) as u64)
     }
 
+    /// Whether `slot` is already within the current mapping.
+    pub(super) fn has_row(&self, slot: u64) -> bool {
+        slot < self.rows()
+    }
+
     /// Makes row `slot` readable, remapping when the file grew past the map.
     pub(super) fn cover(&mut self, slot: u64) -> Result<(), Error> {
         if slot >= self.rows() {

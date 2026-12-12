@@ -433,12 +433,63 @@ fn a_version_mismatch_rebuilds_the_index_and_removes_sidecars() {
 
     let index = block_on(Index::open(&dirs, dir.path())).unwrap();
     assert!(block_on(index.file_states()).unwrap().is_empty());
-    for suffix in ["-wal", "-shm", "-journal"] {
-        assert!(
-            !db.with_file_name(format!("index.db{suffix}")).exists(),
-            "stale index.db{suffix} survived the rebuild"
-        );
+    assert!(
+        !db.with_file_name("index.db-journal").exists(),
+        "stale index.db-journal survived the rebuild"
+    );
+    // The rebuilt index opens in WAL mode, so fresh `-wal`/`-shm` sidecars may
+    // exist while it is open, but none may carry the stale bytes written above.
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = db.with_file_name(format!("index.db{suffix}"));
+        if sidecar.exists() {
+            assert_ne!(
+                fs::read(&sidecar).unwrap(),
+                b"stale",
+                "stale index.db{suffix} survived the rebuild"
+            );
+        }
     }
+}
+
+#[test]
+fn index_runs_in_wal_mode_and_supports_read_only_meta_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (dirs, _dirs_tmp) = dirs();
+    let index = block_on(Index::open(&dirs, dir.path())).unwrap();
+    block_on(index.align_chunker("chunker-v1", "model-v1")).unwrap();
+    block_on(index.replace_file(
+        state("src/a.rs", b"a"),
+        vec![chunk(1..=1, "fn a", "fn", "fn a() {}")],
+    ))
+    .unwrap();
+
+    let db = dirs.worktree_index(dir.path());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    drop(conn);
+
+    // Read-only metadata read while the writer actor is still open in WAL mode.
+    let meta = store::stored_meta(&db).unwrap().unwrap();
+    assert_eq!(meta.chunker, "chunker-v1");
+    assert_eq!(meta.model_id, "model-v1");
+
+    #[cfg(feature = "seed")]
+    {
+        let cloned = dir.path().join("cloned-open.db");
+        store::clone_index(&db, &cloned).unwrap();
+        let cloned_meta = store::stored_meta(&cloned).unwrap().unwrap();
+        assert_eq!(cloned_meta.chunker, "chunker-v1");
+        assert_eq!(cloned_meta.model_id, "model-v1");
+    }
+
+    // And after the writer closes cleanly.
+    drop(index);
+    let meta = store::stored_meta(&db).unwrap().unwrap();
+    assert_eq!(meta.chunker, "chunker-v1");
+    assert_eq!(meta.model_id, "model-v1");
 }
 
 #[test]

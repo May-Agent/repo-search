@@ -15,6 +15,9 @@ pub struct Calibration {
     pub lo: Box<[f32]>,
     /// Per-dimension step, `(hi - lo) / 255`; zero for a constant dimension.
     pub scale: Box<[f32]>,
+    /// Precomputed reciprocal of `scale` (`0.0` for a constant dimension) so
+    /// [`encode`](Self::encode) multiplies instead of dividing.
+    inv_scale: Box<[f32]>,
 }
 
 impl Calibration {
@@ -41,9 +44,15 @@ impl Calibration {
     #[must_use]
     pub fn from_bounds(lo: &[f32], hi: &[f32]) -> Self {
         assert_eq!(lo.len(), hi.len(), "bounds dimension");
+        let scale: Box<[f32]> = lo.iter().zip(hi).map(|(l, h)| (h - l) / 255.0).collect();
+        let inv_scale: Box<[f32]> = scale
+            .iter()
+            .map(|&s| if s == 0.0 { 0.0 } else { 1.0 / s })
+            .collect();
         Self {
             lo: lo.into(),
-            scale: lo.iter().zip(hi).map(|(l, h)| (h - l) / 255.0).collect(),
+            scale,
+            inv_scale,
         }
     }
 
@@ -62,13 +71,35 @@ impl Calibration {
     pub fn encode(&self, row: &[f16], out: &mut [i8]) {
         assert_eq!(row.len(), self.dim(), "row dimension");
         assert_eq!(out.len(), self.dim(), "output dimension");
-        for (((x, out), lo), scale) in row.iter().zip(out).zip(&self.lo).zip(&self.scale) {
-            *out = if *scale == 0.0 {
+        let mut wide = vec![0.0f32; self.dim()];
+        numkong::cast(row, &mut wide).expect("row and buffer are both dim long");
+        for (((&x, out), &lo), &inv) in wide.iter().zip(out).zip(&self.lo).zip(&self.inv_scale) {
+            *out = if inv == 0.0 {
                 -128
             } else {
-                (((x.to_f32() - lo) / scale).round().clamp(0.0, 255.0) - 128.0) as i8
+                (((x - lo) * inv).round().clamp(0.0, 255.0) - 128.0) as i8
             };
         }
+    }
+
+    /// Appends the encoded codes of `row` directly onto `out` without
+    /// pre-zeroing, reusing `wide` as the fp32 conversion buffer.
+    pub(super) fn encode_push(&self, row: &[f16], wide: &mut [f32], out: &mut Vec<i8>) {
+        debug_assert_eq!(row.len(), self.dim());
+        debug_assert_eq!(wide.len(), self.dim());
+        numkong::cast(row, wide).expect("row and buffer are both dim long");
+        out.extend(
+            wide.iter()
+                .zip(&self.lo)
+                .zip(&self.inv_scale)
+                .map(|((&x, &lo), &inv)| {
+                    if inv == 0.0 {
+                        -128
+                    } else {
+                        (((x - lo) * inv).round().clamp(0.0, 255.0) - 128.0) as i8
+                    }
+                }),
+        );
     }
 
     /// Quantizes a query for the int8 dot with [`encode`](Self::encode)d rows:
@@ -90,8 +121,9 @@ impl Calibration {
             out.fill(0);
             return;
         }
+        let inv_step = 1.0 / step;
         for (out, w) in out.iter_mut().zip(&weights) {
-            *out = (w / step).round().clamp(-127.0, 127.0) as i8;
+            *out = (w * inv_step).round().clamp(-127.0, 127.0) as i8;
         }
     }
 }

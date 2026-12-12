@@ -419,3 +419,34 @@ fn a_mask_of_another_size_panics() {
     let mask = super::RowMask::none(3);
     let _ = index.search(&vectors[0], 1, Some(&mask));
 }
+
+#[test]
+fn parallel_scan_above_cutoff_matches_single_thread() {
+    const DIM: usize = 32;
+    const ROWS: usize = 5000;
+    let mut rng = Rng(42);
+    let vectors: Vec<UnitVector> = (0..ROWS).map(|_| rng.unit(DIM)).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let index = index_of(&vectors, dir.path());
+    let query = rng.unit(DIM);
+
+    let one = index.search(&query, 1, None);
+    let four = index.search(&query, 4, None);
+    assert_eq!(one, four);
+    assert_eq!(one.len(), RESULTS);
+
+    // Sparse and dense masks both agree across thread counts.
+    let sparse_hashes: Vec<ContentHash> = (0..ROWS).step_by(17).map(hash_of).collect();
+    let sparse = index.mask(&sparse_hashes);
+    assert_eq!(
+        index.search(&query, 1, Some(&sparse)),
+        index.search(&query, 4, Some(&sparse))
+    );
+
+    let dense_hashes: Vec<ContentHash> = (0..ROWS).filter(|i| i % 5 != 0).map(hash_of).collect();
+    let dense = index.mask(&dense_hashes);
+    assert_eq!(
+        index.search(&query, 1, Some(&dense)),
+        index.search(&query, 4, Some(&dense))
+    );
+}

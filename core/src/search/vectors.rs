@@ -16,9 +16,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot};
 
 use crate::UnitVector;
 use crate::knn::{self, Calibration, KnnIndex, calibration_for};
@@ -161,7 +162,7 @@ impl Vectors {
 
         let mut missing = Vec::new();
         for batch in plan.fresh.chunks(LOAD_BATCH) {
-            let found = cache.get_many(model, batch).await?;
+            let found = cache.slots_for(model, batch).await?;
             reads.cache_lookups += batch.len() as u64;
             let found_hashes: HashSet<ContentHash> = found.iter().map(|v| v.content_hash).collect();
             missing.extend(batch.iter().filter(|h| !found_hashes.contains(h)).copied());
@@ -274,11 +275,13 @@ impl Vectors {
     }
 }
 
-/// The books and indexes, touched only by the thread.
+/// The books and indexes, mutated only by the actor thread. `indexes` sits
+/// behind an `Arc<RwLock<_>>` so concurrent Code and Docs searches can scan
+/// in parallel while writes remain strictly ordered on the actor thread.
 #[derive(Default)]
 struct State {
     /// Code, then docs; built by the first adoption.
-    indexes: Option<[KnnIndex; 2]>,
+    indexes: Arc<RwLock<Option<[KnnIndex; 2]>>>,
     /// The worktree's hashes, each with whether a row of each side (code,
     /// then docs) holds it.
     present: HashMap<ContentHash, [bool; 2]>,
@@ -342,7 +345,7 @@ impl State {
                 restrict,
                 reply,
             } => {
-                let _ = reply.send(self.search(side, &query, threads, restrict.as_deref()));
+                self.spawn_search(side, query, threads, restrict, reply);
             }
         }
     }
@@ -376,7 +379,8 @@ impl State {
     /// Takes a vector out of its side's index.
     fn unload(&mut self, pair: (ContentHash, Side)) {
         if self.loaded.remove(&pair) {
-            let indexes = self.indexes.as_mut().expect("loaded implies built");
+            let mut guard = self.indexes.blocking_write();
+            let indexes = guard.as_mut().expect("loaded implies built");
             indexes[pair.1 as usize].remove(&pair.0);
         }
     }
@@ -433,8 +437,12 @@ impl State {
     /// Says what to look up; once the cache has doubled since the
     /// calibration, the indexes start over and every present hash is fresh.
     fn plan(&mut self, cache_vectors: u64) -> Plan {
-        if self.indexes.is_some() && cache_vectors >= self.built_at.saturating_mul(2) {
-            self.indexes = None;
+        let should_reset = {
+            let guard = self.indexes.try_read().expect("actor is sole writer");
+            guard.is_some() && cache_vectors >= self.built_at.saturating_mul(2)
+        };
+        if should_reset {
+            *self.indexes.blocking_write() = None;
             self.loaded.clear();
             self.absent.clear();
             self.built_at = 0;
@@ -452,51 +460,96 @@ impl State {
         vectors: Vec<(ContentHash, u64)>,
         build: Option<Build>,
     ) -> Result<Adopted, knn::Error> {
-        if self.indexes.is_none() {
+        let mut guard = self.indexes.blocking_write();
+        if guard.is_none() {
             let Some(build) = build else {
                 return Ok(Adopted::NeedsBuild(vectors));
             };
-            let empty = || KnnIndex::build(build.calibration.clone(), &build.file, []);
-            self.indexes = Some([empty()?, empty()?]);
+            *guard = Some(KnnIndex::build_pair(build.calibration, &build.file)?);
             self.built_at = build.vectors;
         }
-        let indexes = self.indexes.as_mut().expect("built above");
+        let indexes = guard.as_mut().expect("built above");
+        let mut per_side: [Vec<(ContentHash, u64)>; 2] = [Vec::new(), Vec::new()];
+        let mut queued: [HashSet<ContentHash>; 2] = [HashSet::new(), HashSet::new()];
+        let mut touched = Vec::new();
         for (hash, slot) in vectors {
             let Some(sides) = self.present.get(&hash) else {
                 continue;
             };
             for side in [Side::Code, Side::Docs] {
-                if !sides[side as usize] || self.loaded.contains(&(hash, side)) {
+                if !sides[side as usize]
+                    || self.loaded.contains(&(hash, side))
+                    || !queued[side as usize].insert(hash)
+                {
                     continue;
                 }
-                indexes[side as usize].insert(hash, slot)?;
+                per_side[side as usize].push((hash, slot));
+            }
+            touched.push(hash);
+        }
+        for (side, (index, rows)) in [Side::Code, Side::Docs]
+            .into_iter()
+            .zip(indexes.iter_mut().zip(per_side))
+        {
+            if rows.is_empty() {
+                continue;
+            }
+            let hashes: Vec<ContentHash> = rows.iter().map(|&(h, _)| h).collect();
+            index.insert_many(rows)?;
+            for hash in hashes {
                 self.loaded.insert((hash, side));
             }
+        }
+        for hash in touched {
             self.absent.remove(&hash);
             self.fresh.remove(&hash);
         }
         Ok(Adopted::Done)
     }
 
-    fn search(
+    /// Acquires a read guard immediately on the actor thread (linearizing
+    /// against every prior `Follow`/`Adopt`/`Settle`) and runs the KNN scan on
+    /// a worker thread so Code and Docs searches execute concurrently.
+    fn spawn_search(
         &self,
         side: Side,
-        query: &UnitVector,
+        query: UnitVector,
         threads: usize,
-        restrict: Option<&[ContentHash]>,
-    ) -> Vec<ContentHash> {
-        let Some(indexes) = &self.indexes else {
-            return Vec::new();
+        restrict: Option<Vec<ContentHash>>,
+        reply: oneshot::Sender<Vec<ContentHash>>,
+    ) {
+        let guard = Arc::clone(&self.indexes)
+            .try_read_owned()
+            .expect("actor is sole writer");
+        let empty = guard
+            .as_ref()
+            .is_none_or(|indexes| indexes[side as usize].is_empty());
+        if empty {
+            let _ = reply.send(Vec::new());
+            return;
+        }
+        let run = move || {
+            let indexes = guard.as_ref().expect("checked non-empty above");
+            let index = &indexes[side as usize];
+            // Built under the read guard, after every update the actor applied:
+            // a removal renumbers rows.
+            let mask = restrict.as_deref().map(|hashes| index.mask(hashes));
+            let hits = index
+                .search(&query, threads, mask.as_ref())
+                .into_iter()
+                .map(|(hash, _)| hash)
+                .collect();
+            let _ = reply.send(hits);
         };
-        let index = &indexes[side as usize];
-        // Built here, after every update this thread has applied: a removal
-        // renumbers rows.
-        let mask = restrict.map(|hashes| index.mask(hashes));
-        index
-            .search(query, threads, mask.as_ref())
-            .into_iter()
-            .map(|(hash, _)| hash)
-            .collect()
+        if let Err(error) = thread::Builder::new()
+            .name("repo-search-knn-scan".into())
+            .spawn(move || {
+                set_current_thread(QosClass::UserInteractive);
+                run();
+            })
+        {
+            tracing::error!(%error, "failed to spawn knn scan worker");
+        }
     }
 }
 
