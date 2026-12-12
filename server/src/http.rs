@@ -1,8 +1,8 @@
 //! The HTTP boundary: the OpenAI-compatible `POST /v1/embeddings` and
-//! `GET /v1/models`, `GET /status` (the server's own report: model state
-//! with download progress and load stage, plus the GPU state watch), the
-//! bearer-token check, the body cap and the `Priority`/`Server-Timing`
-//! headers.
+//! `GET /v1/models`, the internal pre-tokenized binary `POST /internal/embeddings`,
+//! `GET /status` (the server's own report: model state with download progress
+//! and load stage, plus the GPU state watch), the bearer-token check, the body
+//! cap and the `Priority`/`Server-Timing` headers.
 //!
 //! Every handler resolves to a wire response; no error escapes as a
 //! panic. The service is `h1` only: the daemon sends `u=` urgencies over
@@ -19,15 +19,16 @@ use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use repo_search_core::UnitVector;
 use repo_search_core::embed_api::{
     Embedding, EmbeddingData, EmbeddingResponse, EncodingFormat, Input, ListTag, ModelEntry,
-    ModelsResponse, Urgency, encode_vector,
+    ModelsResponse, Urgency, decode_binary_request, encode_binary_response, encode_vector,
 };
 use repo_search_core::model::MODEL_ID;
 
 use crate::backend::{Backend, LoadStage, TextEncoder};
-use crate::loader::{LoaderMsg, ModelState};
-use crate::scheduler::{GpuState, RequestId, SchedulerMsg, Submit};
+use crate::loader::{LoaderMsg, Model, ModelState};
+use crate::scheduler::{Answered, GpuState, RequestId, SchedulerMsg, Submit};
 use crate::{BODY_LIMIT, BusySource};
 
 /// The dimensions Matryoshka truncation accepts.
@@ -263,9 +264,13 @@ async fn handle<B: Backend>(
     }
     match (request.method(), request.uri().path()) {
         (&Method::POST, "/v1/embeddings") => embeddings(shared, request).await,
+        (&Method::POST, "/internal/embeddings") => internal_embeddings(shared, request).await,
         (&Method::GET, "/v1/models") => models(shared),
         (&Method::GET, "/status") => status(shared),
-        (_, "/v1/embeddings") | (_, "/v1/models") | (_, "/status") => reply(
+        (_, "/v1/embeddings")
+        | (_, "/internal/embeddings")
+        | (_, "/v1/models")
+        | (_, "/status") => reply(
             StatusCode::METHOD_NOT_ALLOWED,
             "invalid_request_error",
             "the endpoint does not support this method",
@@ -282,6 +287,86 @@ async fn handle<B: Backend>(
     }
 }
 
+/// Reads a request body up to [`BODY_LIMIT`], refusing over-cap bodies
+/// before reading when their declared lower bound already exceeds it.
+async fn read_body(body: Incoming) -> Result<Bytes, Box<Response<Full<Bytes>>>> {
+    if body.size_hint().lower() > BODY_LIMIT as u64 {
+        return Err(Box::new(too_large()));
+    }
+    let body = Limited::new(body, BODY_LIMIT);
+    body.collect()
+        .await
+        .map(http_body_util::Collected::to_bytes)
+        .map_err(|_| Box::new(too_large()))
+}
+
+/// Validates an optional Matryoshka `dimensions` parameter against [`DIMENSIONS`].
+fn validate_dimensions(dimensions: Option<u32>) -> Result<Option<u32>, Box<Response<Full<Bytes>>>> {
+    match dimensions {
+        None => Ok(None),
+        Some(d) if DIMENSIONS.contains(&d) => Ok(Some(d)),
+        Some(d) => Err(Box::new(reply(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("dimensions must be one of {DIMENSIONS:?}, got {d}"),
+            None,
+            &[],
+        ))),
+    }
+}
+
+/// Submits already-tokenized `ids` to `model`'s scheduler at `urgency` and
+/// awaits the answer, cancelling the request if the handler future drops.
+async fn submit_tokens<B: Backend>(
+    shared: &Shared<B>,
+    model: &Model<B>,
+    urgency: Urgency,
+    ids: Vec<Vec<u32>>,
+) -> Result<Answered, Box<Response<Full<Bytes>>>> {
+    let request_id = RequestId(shared.next_request.fetch_add(1, Ordering::Relaxed));
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let _cancel = CancelGuard {
+        request: request_id,
+        tx: model.scheduler.tx(),
+    };
+    if model
+        .scheduler
+        .submit(Submit {
+            request: request_id,
+            urgency,
+            inputs: ids,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return Err(Box::new(reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the embedding scheduler is gone",
+            None,
+            &[],
+        )));
+    }
+    match reply_rx.await {
+        Ok(Ok(answered)) => Ok(answered),
+        Ok(Err(message)) => Err(Box::new(reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            &message,
+            None,
+            &[],
+        ))),
+        Err(_) => Err(Box::new(reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the embedding scheduler is gone",
+            None,
+            &[],
+        ))),
+    }
+}
+
 /// `POST /v1/embeddings`: readiness, body cap, parse, tokenize, submit,
 /// encode.
 async fn embeddings<B: Backend>(
@@ -295,15 +380,9 @@ async fn embeddings<B: Backend>(
             .get("priority")
             .and_then(|v| v.to_str().ok()),
     );
-    let body = request.into_body();
-    // A declared length over the cap is refused before a byte is read.
-    if body.size_hint().lower() > BODY_LIMIT as u64 {
-        return too_large();
-    }
-    let body = Limited::new(body, BODY_LIMIT);
-    let bytes = match body.collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => return too_large(),
+    let bytes = match read_body(request.into_body()).await {
+        Ok(bytes) => bytes,
+        Err(response) => return *response,
     };
     let parsed: repo_search_core::embed_api::EmbeddingRequest = match serde_json::from_slice(&bytes)
     {
@@ -352,18 +431,9 @@ async fn embeddings<B: Backend>(
             &[],
         );
     }
-    let dimensions = match parsed.dimensions {
-        None => None,
-        Some(d) if DIMENSIONS.contains(&d) => Some(d),
-        Some(d) => {
-            return reply(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &format!("dimensions must be one of {DIMENSIONS:?}, got {d}"),
-                None,
-                &[],
-            );
-        }
+    let dimensions = match validate_dimensions(parsed.dimensions) {
+        Ok(dimensions) => dimensions,
+        Err(response) => return *response,
     };
     let model = match ready(&shared) {
         Ready::Ready(model) => model,
@@ -408,51 +478,9 @@ async fn embeddings<B: Backend>(
         }
     };
     let prompt_tokens = ids.iter().map(Vec::len).sum::<usize>() as u32;
-    let request_id = RequestId(shared.next_request.fetch_add(1, Ordering::Relaxed));
-    let (reply_tx, reply_rx) = oneshot::channel();
-    let _cancel = CancelGuard {
-        request: request_id,
-        tx: model.scheduler.tx(),
-    };
-    if model
-        .scheduler
-        .submit(Submit {
-            request: request_id,
-            urgency,
-            inputs: ids,
-            reply: reply_tx,
-        })
-        .await
-        .is_err()
-    {
-        return reply(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "the embedding scheduler is gone",
-            None,
-            &[],
-        );
-    }
-    let answered = match reply_rx.await {
-        Ok(Ok(answered)) => answered,
-        Ok(Err(message)) => {
-            return reply(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                &message,
-                None,
-                &[],
-            );
-        }
-        Err(_) => {
-            return reply(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "the embedding scheduler is gone",
-                None,
-                &[],
-            );
-        }
+    let answered = match submit_tokens(&shared, &model, urgency, ids).await {
+        Ok(answered) => answered,
+        Err(response) => return *response,
     };
     let format = parsed.encoding_format.unwrap_or(EncodingFormat::Float);
     let data = answered
@@ -461,9 +489,7 @@ async fn embeddings<B: Backend>(
         .enumerate()
         .map(|(index, vector)| {
             let vector = match dimensions {
-                Some(d) => repo_search_core::UnitVector::normalize(
-                    vector.as_slice()[..d as usize].to_vec(),
-                ),
+                Some(d) => UnitVector::normalize(vector.as_slice()[..d as usize].to_vec()),
                 None => vector,
             };
             let embedding = match format {
@@ -494,6 +520,112 @@ async fn embeddings<B: Backend>(
     )
 }
 
+/// `POST /internal/embeddings`: pre-tokenized little-endian binary transport
+/// (`RSE1` request, `RSV1` response) that bypasses server-side tokenization
+/// and JSON/base64 framing. Errors still return the standard JSON envelope.
+async fn internal_embeddings<B: Backend>(
+    shared: Arc<Shared<B>>,
+    request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let _in_flight = shared.in_flight.track();
+    let urgency = Urgency::from_header(
+        request
+            .headers()
+            .get("priority")
+            .and_then(|v| v.to_str().ok()),
+    );
+    let bytes = match read_body(request.into_body()).await {
+        Ok(bytes) => bytes,
+        Err(response) => return *response,
+    };
+    let parsed = match decode_binary_request(&bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("invalid request body: {error}"),
+                None,
+                &[],
+            );
+        }
+    };
+    if parsed.model != MODEL_ID {
+        return reply(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            &format!(
+                "the model {parsed_model} does not exist",
+                parsed_model = parsed.model
+            ),
+            Some("model_not_found"),
+            &[],
+        );
+    }
+    if parsed.inputs.is_empty() || parsed.inputs.iter().any(Vec::is_empty) {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "every input must be a non-empty token sequence",
+            None,
+            &[],
+        );
+    }
+    if parsed.inputs.len() > MAX_INPUTS {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("a request carries at most {MAX_INPUTS} inputs"),
+            None,
+            &[],
+        );
+    }
+    let dimensions = match validate_dimensions(parsed.dimensions) {
+        Ok(dimensions) => dimensions,
+        Err(response) => return *response,
+    };
+    let model = match ready(&shared) {
+        Ready::Ready(model) => model,
+        Ready::Reply(response) => return response,
+    };
+    let max_len = *model
+        .buckets
+        .last()
+        .expect("a model has at least one bucket");
+    if let Some(tokens) = parsed
+        .inputs
+        .iter()
+        .map(Vec::len)
+        .find(|&len| len > max_len)
+    {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("input has {tokens} tokens, over the {max_len}-token maximum"),
+            Some("context_length_exceeded"),
+            &[],
+        );
+    }
+    let answered = match submit_tokens(&shared, &model, urgency, parsed.inputs).await {
+        Ok(answered) => answered,
+        Err(response) => return *response,
+    };
+    let vectors: Vec<UnitVector> = match dimensions {
+        Some(d) => answered
+            .vectors
+            .into_iter()
+            .map(|vector| UnitVector::normalize(vector.as_slice()[..d as usize].to_vec()))
+            .collect(),
+        None => answered.vectors,
+    };
+    let body = encode_binary_response(&vectors).expect("response vectors encode");
+    binary(
+        StatusCode::OK,
+        body,
+        &[("server-timing", &answered.timing.to_header())],
+    )
+}
+
 /// The model is ready, or the request already has its reply.
 enum Ready<B: Backend> {
     /// `ModelState::Ready`.
@@ -502,8 +634,9 @@ enum Ready<B: Backend> {
     Reply(Response<Full<Bytes>>),
 }
 
-/// Resolves the model's readiness for `/v1/` handlers. A `Failed` state
-/// fires one `Retry` — a full inbox only delays it to the next request.
+/// Resolves the model's readiness for `/v1/` and `/internal/` handlers. A
+/// `Failed` state fires one `Retry` — a full inbox only delays it to the next
+/// request.
 fn ready<B: Backend>(shared: &Shared<B>) -> Ready<B> {
     match &*shared.state.borrow() {
         ModelState::Ready(model) => Ready::Ready(model.clone()),
@@ -680,12 +813,32 @@ pub fn refuse_503(body: String) -> Response<Full<Bytes>> {
 
 /// A JSON reply with `content-type` and extra headers.
 fn json(status: StatusCode, body: String, headers: &[(&str, &str)]) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::from(body)));
+    raw_response(status, "application/json", Bytes::from(body), headers)
+}
+
+/// A binary reply with `content-type` and extra headers.
+fn binary(status: StatusCode, body: Vec<u8>, headers: &[(&str, &str)]) -> Response<Full<Bytes>> {
+    raw_response(
+        status,
+        "application/octet-stream",
+        Bytes::from(body),
+        headers,
+    )
+}
+
+/// A reply with `content-type` and extra headers.
+fn raw_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: Bytes,
+    headers: &[(&str, &str)],
+) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(body));
     *response.status_mut() = status;
     let map = response.headers_mut();
     map.insert(
         hyper::header::CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static("application/json"),
+        hyper::header::HeaderValue::from_static(content_type),
     );
     for (name, value) in headers {
         map.insert(

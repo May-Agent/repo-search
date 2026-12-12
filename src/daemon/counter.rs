@@ -85,16 +85,20 @@ impl PromptCounter {
         &BUCKETS
     }
 
-    /// The request `input` for a query: `task`'s prompt for `query`, cut
-    /// to the model's cap. The cut starts at the byte offset where the
-    /// `MAX_TOKENS - specials`-th token begins, then shrinks a char at a
-    /// time while `count` still disagrees — merges spanning the cut can
+    /// The request `input` and its token ids for a query: `task`'s prompt for
+    /// `query`, cut to the model's cap. The cut starts at the byte offset where
+    /// the `MAX_TOKENS - specials`-th token begins, then shrinks a char at a
+    /// time while `encode_fast` still disagrees — merges spanning the cut can
     /// push the encoding back over.
     #[must_use]
-    pub fn query_input(&self, task: QueryTask, query: &str) -> String {
+    pub fn query_tokens(&self, task: QueryTask, query: &str) -> (String, Box<[u32]>) {
         let mut prompt = task.prompt(query);
-        if self.count(&prompt) <= MAX_TOKENS {
-            return prompt;
+        let encoding = self
+            .tokenizer
+            .encode_fast(prompt.as_str(), true)
+            .expect("a loaded tokenizer encodes every input");
+        if encoding.len() <= MAX_TOKENS {
+            return (prompt, encoding.get_ids().to_vec().into_boxed_slice());
         }
         let encoding = self
             .tokenizer
@@ -110,8 +114,22 @@ impl PromptCounter {
             cut -= 1;
         }
         prompt.truncate(cut);
-        while self.count(&prompt) > MAX_TOKENS && prompt.pop().is_some() {}
-        prompt
+        loop {
+            let encoding = self
+                .tokenizer
+                .encode_fast(prompt.as_str(), true)
+                .expect("a loaded tokenizer encodes every input");
+            if encoding.len() <= MAX_TOKENS || prompt.pop().is_none() {
+                return (prompt, encoding.get_ids().to_vec().into_boxed_slice());
+            }
+        }
+    }
+
+    /// The request `input` for a query: `task`'s prompt for `query`, cut
+    /// to the model's cap.
+    #[must_use]
+    pub fn query_input(&self, task: QueryTask, query: &str) -> String {
+        self.query_tokens(task, query).0
     }
 
     /// Formats `title` and `text` under [`DOCUMENT`] with exact pre-allocation.
@@ -178,5 +196,15 @@ impl TokenCounter for PromptCounter {
     fn document_tokens(&self, title: &str, text: &str) -> usize {
         let bytes = DOCUMENT.bytes(title, &[text]);
         self.count(&Self::format_document(title, &[text], bytes))
+    }
+
+    fn encode_document(&self, title: &str, text: &str) -> Option<Box<[u32]>> {
+        let bytes = DOCUMENT.bytes(title, &[text]);
+        let doc = Self::format_document(title, &[text], bytes);
+        let encoding = self
+            .tokenizer
+            .encode_fast(doc.as_str(), true)
+            .expect("a loaded tokenizer encodes every input");
+        Some(encoding.get_ids().to_vec().into_boxed_slice())
     }
 }

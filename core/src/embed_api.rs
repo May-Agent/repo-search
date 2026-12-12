@@ -1,5 +1,6 @@
-//! The wire types of the embedding server's OpenAI-compatible API:
-//! `POST /v1/embeddings`, `GET /v1/models`, the RFC 9218 `Priority`
+//! The wire types of the embedding server's OpenAI-compatible API
+//! (`POST /v1/embeddings`, `GET /v1/models`), the internal pre-tokenized
+//! binary transport (`POST /internal/embeddings`), the RFC 9218 `Priority`
 //! request header and the `Server-Timing` response header.
 
 use std::fmt;
@@ -455,6 +456,327 @@ pub fn decode_vector(text: &str) -> Result<Vec<f32>, VectorError> {
         .collect())
 }
 
+/// Magic header for `POST /internal/embeddings` binary requests (version 1).
+pub const BINARY_REQUEST_MAGIC: [u8; 4] = *b"RSE1";
+
+/// Magic header for `POST /internal/embeddings` binary responses (version 1).
+pub const BINARY_RESPONSE_MAGIC: [u8; 4] = *b"RSV1";
+
+/// A failure encoding or decoding the binary `/internal/embeddings` protocol.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BinaryError {
+    /// The payload did not start with the expected magic header.
+    #[error("invalid binary protocol magic")]
+    InvalidMagic,
+    /// The payload ended before all declared fields could be read.
+    #[error("truncated binary payload")]
+    Truncated,
+    /// Unexpected bytes remained after the decoded message ended.
+    #[error("trailing bytes in binary payload: {0} extra")]
+    TrailingBytes(usize),
+    /// The model id bytes were not valid UTF-8.
+    #[error("invalid UTF-8 in model id")]
+    InvalidUtf8,
+    /// A length or element count overflowed the wire or host integer range.
+    #[error("binary payload length overflow")]
+    Overflow,
+    /// An invalid vector dimension (zero when vectors are present, mismatched
+    /// vector widths on encode, or `dimensions: Some(0)`).
+    #[error("invalid vector dimension: {0}")]
+    InvalidDimension(usize),
+}
+
+/// Decoded `POST /internal/embeddings` binary request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryEmbeddingRequest {
+    /// The model id to embed with.
+    pub model: String,
+    /// Matryoshka-truncated output width; `None` is the full width.
+    pub dimensions: Option<u32>,
+    /// Pre-tokenized input sequences.
+    pub inputs: Vec<Vec<u32>>,
+}
+
+/// Encodes a pre-tokenized `POST /internal/embeddings` request in the
+/// little-endian `RSE1` binary format:
+/// - `magic: [u8; 4] = *b"RSE1"`
+/// - `model_len: u16` LE + `model` UTF-8 bytes
+/// - `dimensions: u32` LE (`0` = full width / `None`, nonzero = `Some(d)`)
+/// - `count: u32` LE
+/// - For each input: `len: u32` LE + `len` × `u32` LE token ids
+///
+/// # Errors
+///
+/// [`BinaryError::InvalidDimension`] when `dimensions` is `Some(0)`, or
+/// [`BinaryError::Overflow`] when `model`, `inputs`, an input's token count,
+/// or the total byte length exceeds wire limits.
+pub fn encode_binary_request(
+    model: &str,
+    dimensions: Option<u32>,
+    inputs: &[impl AsRef<[u32]>],
+) -> Result<Vec<u8>, BinaryError> {
+    let dim_wire = match dimensions {
+        None => 0u32,
+        Some(0) => return Err(BinaryError::InvalidDimension(0)),
+        Some(d) => d,
+    };
+    let model_len = u16::try_from(model.len()).map_err(|_| BinaryError::Overflow)?;
+    let count = u32::try_from(inputs.len()).map_err(|_| BinaryError::Overflow)?;
+
+    let mut total = 4usize
+        .checked_add(2)
+        .and_then(|n| n.checked_add(model.len()))
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(4))
+        .ok_or(BinaryError::Overflow)?;
+    for input in inputs {
+        let ids = input.as_ref();
+        let _ = u32::try_from(ids.len()).map_err(|_| BinaryError::Overflow)?;
+        let ids_bytes = ids.len().checked_mul(4).ok_or(BinaryError::Overflow)?;
+        total = total
+            .checked_add(4)
+            .and_then(|n| n.checked_add(ids_bytes))
+            .ok_or(BinaryError::Overflow)?;
+    }
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&BINARY_REQUEST_MAGIC);
+    out.extend_from_slice(&model_len.to_le_bytes());
+    out.extend_from_slice(model.as_bytes());
+    out.extend_from_slice(&dim_wire.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    for input in inputs {
+        let ids = input.as_ref();
+        out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `u32` has no uninitialized padding bytes, `u8` has
+            // alignment 1, and on little-endian targets the in-memory layout
+            // matches the little-endian wire format.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(ids.as_ptr().cast::<u8>(), std::mem::size_of_val(ids))
+            };
+            out.extend_from_slice(bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for &id in ids {
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes a `POST /internal/embeddings` request from the little-endian
+/// `RSE1` binary format.
+///
+/// # Errors
+///
+/// [`BinaryError`] on invalid magic, truncated payload, trailing bytes,
+/// invalid UTF-8 model id, or length overflow.
+pub fn decode_binary_request(bytes: &[u8]) -> Result<BinaryEmbeddingRequest, BinaryError> {
+    let (magic, mut rest) = bytes.split_at_checked(4).ok_or(BinaryError::Truncated)?;
+    if magic != BINARY_REQUEST_MAGIC {
+        return Err(BinaryError::InvalidMagic);
+    }
+
+    let (model_len_bytes, next) = rest.split_at_checked(2).ok_or(BinaryError::Truncated)?;
+    let model_len = u16::from_le_bytes([model_len_bytes[0], model_len_bytes[1]]) as usize;
+    let (model_bytes, next) = next
+        .split_at_checked(model_len)
+        .ok_or(BinaryError::Truncated)?;
+    let model = std::str::from_utf8(model_bytes)
+        .map_err(|_| BinaryError::InvalidUtf8)?
+        .to_owned();
+
+    let (dim_bytes, next) = next.split_at_checked(4).ok_or(BinaryError::Truncated)?;
+    let dimensions =
+        match u32::from_le_bytes([dim_bytes[0], dim_bytes[1], dim_bytes[2], dim_bytes[3]]) {
+            0 => None,
+            d => Some(d),
+        };
+
+    let (count_bytes, next) = next.split_at_checked(4).ok_or(BinaryError::Truncated)?;
+    let count = usize::try_from(u32::from_le_bytes([
+        count_bytes[0],
+        count_bytes[1],
+        count_bytes[2],
+        count_bytes[3],
+    ]))
+    .map_err(|_| BinaryError::Overflow)?;
+    rest = next;
+
+    // Each input carries at least its 4-byte length prefix; validate before
+    // pre-allocating so a malformed header cannot trigger an OOM allocation.
+    let min_bytes = count.checked_mul(4).ok_or(BinaryError::Overflow)?;
+    if rest.len() < min_bytes {
+        return Err(BinaryError::Truncated);
+    }
+
+    let mut inputs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (len_bytes, next) = rest.split_at_checked(4).ok_or(BinaryError::Truncated)?;
+        let len = usize::try_from(u32::from_le_bytes([
+            len_bytes[0],
+            len_bytes[1],
+            len_bytes[2],
+            len_bytes[3],
+        ]))
+        .map_err(|_| BinaryError::Overflow)?;
+        let byte_len = len.checked_mul(4).ok_or(BinaryError::Overflow)?;
+        let (raw_ids, next) = next
+            .split_at_checked(byte_len)
+            .ok_or(BinaryError::Truncated)?;
+        rest = next;
+        let ids: Vec<u32> = raw_ids
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        inputs.push(ids);
+    }
+
+    if !rest.is_empty() {
+        return Err(BinaryError::TrailingBytes(rest.len()));
+    }
+
+    Ok(BinaryEmbeddingRequest {
+        model,
+        dimensions,
+        inputs,
+    })
+}
+
+/// Encodes a `POST /internal/embeddings` response in the little-endian `RSV1`
+/// binary format:
+/// - `magic: [u8; 4] = *b"RSV1"`
+/// - `count: u32` LE
+/// - `dim: u32` LE
+/// - `count * dim` × `f32` LE
+///
+/// # Errors
+///
+/// [`BinaryError::InvalidDimension`] when any vector is empty or vectors do
+/// not share one dimension, or [`BinaryError::Overflow`] on length overflow.
+pub fn encode_binary_response(vectors: &[impl AsRef<[f32]>]) -> Result<Vec<u8>, BinaryError> {
+    let count = u32::try_from(vectors.len()).map_err(|_| BinaryError::Overflow)?;
+    let dim_usize = match vectors.first() {
+        None => 0,
+        Some(first) => {
+            let d = first.as_ref().len();
+            if d == 0 {
+                return Err(BinaryError::InvalidDimension(0));
+            }
+            for vector in &vectors[1..] {
+                let len = vector.as_ref().len();
+                if len != d {
+                    return Err(BinaryError::InvalidDimension(len));
+                }
+            }
+            d
+        }
+    };
+    let dim = u32::try_from(dim_usize).map_err(|_| BinaryError::Overflow)?;
+    let payload_bytes = vectors
+        .len()
+        .checked_mul(dim_usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(BinaryError::Overflow)?;
+    let total = 12usize
+        .checked_add(payload_bytes)
+        .ok_or(BinaryError::Overflow)?;
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&BINARY_RESPONSE_MAGIC);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&dim.to_le_bytes());
+    for vector in vectors {
+        let slice = vector.as_ref();
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `f32` has no uninitialized padding bytes, `u8` has
+            // alignment 1, and on little-endian targets the in-memory layout
+            // matches the little-endian wire format.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    slice.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(slice),
+                )
+            };
+            out.extend_from_slice(bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for &f in slice {
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes a `POST /internal/embeddings` response from the little-endian
+/// `RSV1` binary format.
+///
+/// # Errors
+///
+/// [`BinaryError`] on invalid magic, truncated payload, trailing bytes, zero
+/// `dim` when `count > 0`, or length overflow.
+pub fn decode_binary_response(bytes: &[u8]) -> Result<Vec<Vec<f32>>, BinaryError> {
+    let (magic, rest) = bytes.split_at_checked(4).ok_or(BinaryError::Truncated)?;
+    if magic != BINARY_RESPONSE_MAGIC {
+        return Err(BinaryError::InvalidMagic);
+    }
+    let (count_bytes, rest) = rest.split_at_checked(4).ok_or(BinaryError::Truncated)?;
+    let (dim_bytes, payload) = rest.split_at_checked(4).ok_or(BinaryError::Truncated)?;
+    let count = usize::try_from(u32::from_le_bytes([
+        count_bytes[0],
+        count_bytes[1],
+        count_bytes[2],
+        count_bytes[3],
+    ]))
+    .map_err(|_| BinaryError::Overflow)?;
+    let dim = usize::try_from(u32::from_le_bytes([
+        dim_bytes[0],
+        dim_bytes[1],
+        dim_bytes[2],
+        dim_bytes[3],
+    ]))
+    .map_err(|_| BinaryError::Overflow)?;
+
+    if count > 0 && dim == 0 {
+        return Err(BinaryError::InvalidDimension(0));
+    }
+    let expected_bytes = count
+        .checked_mul(dim)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(BinaryError::Overflow)?;
+    if payload.len() < expected_bytes {
+        return Err(BinaryError::Truncated);
+    }
+    if payload.len() > expected_bytes {
+        return Err(BinaryError::TrailingBytes(payload.len() - expected_bytes));
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let row_bytes = dim * 4;
+    let mut vectors = Vec::with_capacity(count);
+    for row in payload.chunks_exact(row_bytes) {
+        let floats: Vec<f32> = row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        vectors.push(floats);
+    }
+    Ok(vectors)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +947,159 @@ mod tests {
                 wait: Duration::from_micros(500),
                 overtaken: 0,
             }
+        );
+    }
+
+    #[test]
+    fn binary_request_round_trips() {
+        let inputs: &[&[u32]] = &[&[2, 42, 1000, 1], &[2, 7, 1]];
+        let bytes = encode_binary_request("test-model", Some(256), inputs).expect("encodes");
+        assert_eq!(&bytes[..4], b"RSE1");
+        let decoded = decode_binary_request(&bytes).expect("decodes");
+        assert_eq!(
+            decoded,
+            BinaryEmbeddingRequest {
+                model: "test-model".to_owned(),
+                dimensions: Some(256),
+                inputs: vec![vec![2, 42, 1000, 1], vec![2, 7, 1]],
+            }
+        );
+
+        let full_width =
+            encode_binary_request("m", None, &[&[1u32, 2, 3][..]]).expect("encodes full width");
+        let decoded = decode_binary_request(&full_width).expect("decodes full width");
+        assert_eq!(decoded.dimensions, None);
+        assert_eq!(decoded.inputs, vec![vec![1, 2, 3]]);
+
+        let empty_inputs: &[&[u32]] = &[];
+        let empty = encode_binary_request("m", None, empty_inputs).expect("encodes empty");
+        let decoded = decode_binary_request(&empty).expect("decodes empty");
+        assert!(decoded.inputs.is_empty());
+    }
+
+    #[test]
+    fn binary_request_rejects_malformed_payloads() {
+        assert_eq!(decode_binary_request(b""), Err(BinaryError::Truncated));
+        assert_eq!(decode_binary_request(b"RSE"), Err(BinaryError::Truncated));
+        assert_eq!(
+            decode_binary_request(b"NOPE0000"),
+            Err(BinaryError::InvalidMagic)
+        );
+        assert_eq!(
+            encode_binary_request("m", Some(0), &[&[1u32][..]]),
+            Err(BinaryError::InvalidDimension(0))
+        );
+
+        let mut valid = encode_binary_request("abc", Some(128), &[&[10u32, 20][..]]).unwrap();
+        // Truncate at every prefix.
+        for cut in 0..valid.len() {
+            assert_eq!(
+                decode_binary_request(&valid[..cut]),
+                Err(BinaryError::Truncated),
+                "cut at {cut}"
+            );
+        }
+
+        // Trailing byte.
+        valid.push(0xFF);
+        assert_eq!(
+            decode_binary_request(&valid),
+            Err(BinaryError::TrailingBytes(1))
+        );
+
+        // Invalid UTF-8 in model id.
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(b"RSE1");
+        bad_utf8.extend_from_slice(&2u16.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        bad_utf8.extend_from_slice(&0u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_binary_request(&bad_utf8),
+            Err(BinaryError::InvalidUtf8)
+        );
+
+        // Huge count does not OOM.
+        let mut huge_count = Vec::new();
+        huge_count.extend_from_slice(b"RSE1");
+        huge_count.extend_from_slice(&1u16.to_le_bytes());
+        huge_count.push(b'm');
+        huge_count.extend_from_slice(&0u32.to_le_bytes());
+        huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            decode_binary_request(&huge_count),
+            Err(BinaryError::Truncated)
+        );
+    }
+
+    #[test]
+    fn binary_response_round_trips() {
+        let vectors: &[&[f32]] = &[&[0.1, -0.2, 3.5, f32::MIN_POSITIVE], &[1.0, 0.0, -1.0, 0.5]];
+        let bytes = encode_binary_response(vectors).expect("encodes");
+        assert_eq!(&bytes[..4], b"RSV1");
+        assert_eq!(bytes.len(), 12 + 2 * 4 * 4);
+        let decoded = decode_binary_response(&bytes).expect("decodes");
+        assert_eq!(decoded, vec![vectors[0].to_vec(), vectors[1].to_vec()]);
+
+        let empty: &[&[f32]] = &[];
+        let bytes = encode_binary_response(empty).expect("encodes empty");
+        assert_eq!(
+            decode_binary_response(&bytes).expect("decodes empty"),
+            Vec::<Vec<f32>>::new()
+        );
+    }
+
+    #[test]
+    fn binary_response_rejects_malformed_payloads() {
+        assert_eq!(decode_binary_response(b""), Err(BinaryError::Truncated));
+        assert_eq!(
+            decode_binary_response(b"RSE100000000"),
+            Err(BinaryError::InvalidMagic)
+        );
+
+        // Mismatched or zero dims on encode.
+        assert_eq!(
+            encode_binary_response(&[&[][..]]),
+            Err(BinaryError::InvalidDimension(0))
+        );
+        assert_eq!(
+            encode_binary_response(&[&[1.0f32, 2.0][..], &[1.0f32][..]]),
+            Err(BinaryError::InvalidDimension(1))
+        );
+
+        // count > 0 with dim == 0.
+        let mut zero_dim = Vec::new();
+        zero_dim.extend_from_slice(b"RSV1");
+        zero_dim.extend_from_slice(&1u32.to_le_bytes());
+        zero_dim.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_binary_response(&zero_dim),
+            Err(BinaryError::InvalidDimension(0))
+        );
+
+        // count * dim * 4 overflow.
+        let mut overflow = Vec::new();
+        overflow.extend_from_slice(b"RSV1");
+        overflow.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            decode_binary_response(&overflow),
+            Err(BinaryError::Overflow)
+        );
+
+        // Truncated and trailing bytes.
+        let mut valid = encode_binary_response(&[&[1.0f32, -2.0][..]]).unwrap();
+        for cut in 0..valid.len() {
+            assert_eq!(
+                decode_binary_response(&valid[..cut]),
+                Err(BinaryError::Truncated),
+                "cut at {cut}"
+            );
+        }
+        valid.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            decode_binary_response(&valid),
+            Err(BinaryError::TrailingBytes(3))
         );
     }
 }

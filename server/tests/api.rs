@@ -1078,3 +1078,206 @@ async fn idle_exit_closes_even_keep_alive_connections() {
         .expect("a clean exit");
     drop(client);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn internal_binary_embeddings_happy_path_dimensions_and_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = TempModel {
+        dir: dir.path().to_path_buf(),
+        progress: None,
+        gate: None,
+    };
+    let server = spawn_server(
+        model,
+        Some("secret-token".to_owned()),
+        Duration::from_secs(600),
+        |b| {
+            b.set_dim(768);
+        },
+    )
+    .await;
+    until_ready(&server).await;
+    let client = unix_client(&server);
+
+    // Pre-tokenized inputs arrive at the embedder verbatim (no re-tokenization)
+    // and return RSV1 binary vectors in input order with Server-Timing.
+    let seq1 = vec![10u32, 20, 30, 40];
+    let seq2 = vec![99u32, 100, 101];
+    let payload = embed_api::encode_binary_request(MODEL_ID, None, &[&seq1, &seq2]).unwrap();
+    let response = client
+        .post("http://localhost/internal/embeddings")
+        .header("content-type", "application/octet-stream")
+        .header("priority", "u=0")
+        .body(payload)
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    assert!(response.headers().contains_key("server-timing"));
+    let body = response.bytes().await.expect("bytes");
+    let vectors = embed_api::decode_binary_response(&body).expect("decodes RSV1");
+    assert_eq!(vectors.len(), 2);
+    assert_eq!(
+        vectors[0],
+        repo_search_server::stub::bag_of_ids(&seq1, 768).as_slice()
+    );
+    assert_eq!(
+        vectors[1],
+        repo_search_server::stub::bag_of_ids(&seq2, 768).as_slice()
+    );
+
+    // Matryoshka dimensions = 256 truncates and renormalizes.
+    let seq_dim = (1u32..500)
+        .map(|seed| vec![seed, seed + 1, seed + 2])
+        .find(|ids| {
+            repo_search_server::stub::bag_of_ids(ids, 768).as_slice()[..256]
+                .iter()
+                .any(|x| *x != 0.0)
+        })
+        .expect("a sequence lands inside 256 dims");
+    let payload = embed_api::encode_binary_request(MODEL_ID, Some(256), &[&seq_dim]).unwrap();
+    let response = client
+        .post("http://localhost/internal/embeddings")
+        .header("content-type", "application/octet-stream")
+        .body(payload)
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(response.status(), 200);
+    let vectors =
+        embed_api::decode_binary_response(&response.bytes().await.unwrap()).expect("decodes");
+    assert_eq!(vectors.len(), 1);
+    assert_eq!(vectors[0].len(), 256);
+    let norm: f32 = vectors[0].iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-5, "renormalized to unit length");
+
+    // TCP requires the same bearer auth as /v1/embeddings.
+    let tcp = tcp_client();
+    let tcp_url = format!("http://{}/internal/embeddings", server.tcp);
+    let payload = embed_api::encode_binary_request(MODEL_ID, None, &[&seq1]).unwrap();
+    let unauth = tcp
+        .post(&tcp_url)
+        .body(payload.clone())
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(unauth.status(), 401);
+    let err: embed_api::ErrorBody = unauth.json().await.expect("error json");
+    assert_eq!(err.error.code.as_deref(), Some("invalid_api_key"));
+
+    let authed = tcp
+        .post(&tcp_url)
+        .bearer_auth("secret-token")
+        .body(payload)
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(authed.status(), 200);
+    server.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn internal_binary_embeddings_errors_use_json_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = TempModel {
+        dir: dir.path().to_path_buf(),
+        progress: None,
+        gate: None,
+    };
+    let server = spawn_server(model, None, Duration::from_secs(600), |_| {}).await;
+    let client = unix_client(&server);
+
+    // Before readiness: 503 model_not_ready.
+    let valid_payload =
+        embed_api::encode_binary_request(MODEL_ID, None, &[&[1u32, 2, 3][..]]).unwrap();
+    let not_ready = client
+        .post("http://localhost/internal/embeddings")
+        .body(valid_payload)
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(not_ready.status(), 503);
+    let err: embed_api::ErrorBody = not_ready.json().await.expect("json");
+    assert_eq!(err.error.code.as_deref(), Some("model_not_ready"));
+
+    until_ready(&server).await;
+
+    // Non-POST returns 405.
+    let get = client
+        .get("http://localhost/internal/embeddings")
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(get.status(), 405);
+
+    // Malformed binary body returns 400.
+    let bad = client
+        .post("http://localhost/internal/embeddings")
+        .body(b"NOPE".to_vec())
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(bad.status(), 400);
+    let _: embed_api::ErrorBody = bad.json().await.expect("json");
+
+    // Wrong model id returns 404 model_not_found.
+    let wrong_model =
+        embed_api::encode_binary_request("wrong-model", None, &[&[1u32, 2][..]]).unwrap();
+    let resp = client
+        .post("http://localhost/internal/embeddings")
+        .body(wrong_model)
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), 404);
+    let err: embed_api::ErrorBody = resp.json().await.expect("json");
+    assert_eq!(err.error.code.as_deref(), Some("model_not_found"));
+
+    // Empty inputs and empty token sequence return 400.
+    let empty_inputs: &[&[u32]] = &[];
+    let resp = client
+        .post("http://localhost/internal/embeddings")
+        .body(embed_api::encode_binary_request(MODEL_ID, None, empty_inputs).unwrap())
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), 400);
+
+    let resp = client
+        .post("http://localhost/internal/embeddings")
+        .body(embed_api::encode_binary_request(MODEL_ID, None, &[&[][..]]).unwrap())
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), 400);
+
+    // Invalid dimensions returns 400.
+    let resp = client
+        .post("http://localhost/internal/embeddings")
+        .body(embed_api::encode_binary_request(MODEL_ID, Some(99), &[&[1u32][..]]).unwrap())
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), 400);
+
+    // Sequence longer than largest bucket (512) returns 400 context_length_exceeded.
+    let over_cap = vec![1u32; 513];
+    let resp = client
+        .post("http://localhost/internal/embeddings")
+        .body(embed_api::encode_binary_request(MODEL_ID, None, &[&over_cap]).unwrap())
+        .send()
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), 400);
+    let err: embed_api::ErrorBody = resp.json().await.expect("json");
+    assert_eq!(err.error.code.as_deref(), Some("context_length_exceeded"));
+
+    server.task.abort();
+}

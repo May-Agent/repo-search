@@ -34,6 +34,12 @@ impl UnitVector {
     }
 }
 
+impl AsRef<[f32]> for UnitVector {
+    fn as_ref(&self) -> &[f32] {
+        &self.0
+    }
+}
+
 /// Counts the model's tokens. The chunker enforces its cap on every chunk's
 /// embedded document through this interface; implementations tokenize the
 /// document [`crate::model::DOCUMENT`] formats.
@@ -60,6 +66,15 @@ pub trait TokenCounter: Send + Sync {
     /// Tokens of the document the model embeds for `title` and `text`,
     /// special tokens included.
     fn document_tokens(&self, title: &str, text: &str) -> usize;
+
+    /// Encodes the document the model embeds for `title` and `text`,
+    /// special tokens included, returning the token ids when the counter
+    /// wraps a real tokenizer. Returns `None` for counters that only
+    /// estimate lengths, so callers fall back to [`TokenCounter::document_tokens`]
+    /// and text transport.
+    fn encode_document(&self, _title: &str, _text: &str) -> Option<Box<[u32]>> {
+        None
+    }
 }
 
 #[cfg(test)]

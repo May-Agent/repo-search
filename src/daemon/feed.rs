@@ -187,8 +187,8 @@ pub fn spawn<T: Tokens>(config: FeederConfig<T>) -> mpsc::Sender<FeedMsg> {
     tx
 }
 
-/// Counts each pending chunk's document tokens on a scoped worker pool
-/// sized by [`std::thread::available_parallelism`], off the executor.
+/// Counts and pre-tokenizes each pending chunk's document on a scoped worker
+/// pool sized by [`std::thread::available_parallelism`], off the executor.
 async fn count_pending<T: Tokens>(
     mut pending: Vec<PendingChunk>,
     counter: Arc<T::Counter>,
@@ -205,10 +205,19 @@ async fn count_pending<T: Tokens>(
         let count_batch = |batch: Vec<PendingChunk>, counter: &T::Counter| {
             batch
                 .into_iter()
-                .map(|chunk| PendingItem {
-                    tokens: u32::try_from(counter.document_tokens(&chunk.title, &chunk.text))
-                        .expect("a chunk is capped at 512 tokens"),
-                    chunk,
+                .map(|chunk| {
+                    let (tokens, ids) = match counter.encode_document(&chunk.title, &chunk.text) {
+                        Some(ids) => (
+                            u32::try_from(ids.len()).expect("a chunk is capped at 512 tokens"),
+                            Some(ids),
+                        ),
+                        None => (
+                            u32::try_from(counter.document_tokens(&chunk.title, &chunk.text))
+                                .expect("a chunk is capped at 512 tokens"),
+                            None,
+                        ),
+                    };
+                    PendingItem { chunk, tokens, ids }
                 })
                 .collect::<Vec<PendingItem>>()
         };
@@ -320,6 +329,66 @@ mod tests {
                 .map(|item| (item.chunk.title, item.tokens))
                 .collect();
             assert_eq!(actual, expected, "count {count}");
+        }
+    }
+
+    struct PreTokenizingCounter;
+
+    impl TokenCounter for PreTokenizingCounter {
+        fn count(&self, text: &str) -> usize {
+            text.len()
+        }
+
+        fn fits(&self, title: &str, text: &[&str], max: usize) -> bool {
+            title.len() + text.iter().map(|s| s.len()).sum::<usize>() <= max
+        }
+
+        fn fit_end(&self, _: &str, _: &[&str], _: usize) -> Option<usize> {
+            None
+        }
+
+        fn document_tokens(&self, _: &str, _: &str) -> usize {
+            panic!("count_pending must not call document_tokens when encode_document returns Some")
+        }
+
+        fn encode_document(&self, title: &str, text: &str) -> Option<Box<[u32]>> {
+            let len = (title.len() + text.len()).max(1);
+            Some((0..len as u32).collect::<Vec<_>>().into_boxed_slice())
+        }
+    }
+
+    impl QueryInput for PreTokenizingCounter {
+        fn input(&self, task: QueryTask, query: &str) -> String {
+            task.prompt(query)
+        }
+    }
+
+    struct PreTokenizingTokens;
+
+    impl Tokens for PreTokenizingTokens {
+        type Counter = PreTokenizingCounter;
+
+        async fn load(
+            &self,
+            _: &tokio::sync::watch::Sender<Fetch>,
+        ) -> Result<Self::Counter, String> {
+            Ok(PreTokenizingCounter)
+        }
+    }
+
+    #[tokio::test]
+    async fn count_pending_carries_pretokenized_ids_without_double_encoding() {
+        let counter = Arc::new(PreTokenizingCounter);
+        let input: Vec<PendingChunk> = (0..12).map(make_chunk).collect();
+        let got = count_pending::<PreTokenizingTokens>(input, counter)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 12);
+        for item in got {
+            let expected_len = item.chunk.title.len() + item.chunk.text.len();
+            assert_eq!(item.tokens as usize, expected_len);
+            let ids = item.ids.expect("pre-tokenized ids are carried");
+            assert_eq!(ids.len(), expected_len);
         }
     }
 }
