@@ -208,7 +208,7 @@ async fn query_preempts_indexing() {
     // simulation, not a wait for a signal.
     backend.set_delay(
         Instance::Ane,
-        repo_search_server::stub::BUCKETS[2],
+        *repo_search_server::stub::BUCKETS.last().expect("buckets"),
         Duration::from_secs(5),
     );
     let gate = backend.gate_first_index(Instance::Ane);

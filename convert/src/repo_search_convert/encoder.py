@@ -1,75 +1,72 @@
-"""The traced torch module: EmbeddingGemma 2 text encoder at one fixed length.
+"""The traced torch module: EmbeddingGemma 2 text encoder at one fixed shape.
 
 Attention is the eager path — explicit matmul + mask + softmax + matmul — because the
-fused SDPA op does not compile for the Neural Engine. RoPE cos/sin tables and the
-sliding-window band are registered as constant buffers so they bake into the model.
-Output is mean-pooled over the attention mask, amax pre-scaled, then L2-normalized.
+fused SDPA op does not compile for the Neural Engine. RoPE cos/sin tables are
+registered as constant buffers so they bake into the model. For lengths within
+``config.sliding_window`` (512), the bidirectional sliding-window band is identically
+zero and omitted. Output is mean-pooled over the attention mask before the bias-free
+``embedding_projection``, amax pre-scaled, then L2-normalized.
 """
 
 import torch
-from transformers.masking_utils import create_bidirectional_sliding_window_mask
 
 NEG = -1e4
 
 
 class Encoder(torch.nn.Module):
-    def __init__(self, lm, length):
+    def __init__(self, lm, length: int, batch_size: int = 1):
         super().__init__()
         self.lm = lm
         cfg = lm.config
+        if cfg.sliding_window < length:
+            raise RuntimeError(
+                f"sliding_window ({cfg.sliding_window}) < length ({length}); band mask required"
+            )
+        if lm.embedding_projection.bias is not None:
+            raise RuntimeError(
+                "embedding_projection has a bias; cannot commute past masked mean pooling"
+            )
         pos = torch.arange(length).unsqueeze(0)
         dummy = torch.zeros(1, length, cfg.hidden_size)
         for t in set(cfg.layer_types):
             cos, sin = lm.rotary_emb(dummy, pos, t)
             self.register_buffer(f"cos_{t}", cos)
             self.register_buffer(f"sin_{t}", sin)
-        band = create_bidirectional_sliding_window_mask(
-            config=cfg,
-            inputs_embeds=dummy,
-            attention_mask=torch.ones(1, length, dtype=torch.long),
-        )
-        if band is None:
-            band = torch.zeros(1, 1, length, length)
-        elif band.dtype == torch.bool:
-            band = torch.where(band, 0.0, NEG).view(1, 1, length, length)
-        else:
-            band = torch.where(band < -1, NEG, 0.0).view(1, 1, length, length)
-        self.register_buffer("band", band.float())
 
         self.length = length
+        self.batch_size = batch_size
 
     def attention(self, i, a, h, mask, cos, sin):
-        cfg, L = self.lm.config, self.length
+        cfg, B, L = self.lm.config, self.batch_size, self.length
         nh, hd = cfg.num_attention_heads, a.head_dim
         nkv = cfg.per_layer_config[i].num_key_value_heads
-        q = a.q_norm(a.q_proj(h).view(1, L, nh, hd).transpose(1, 2))
-        k = a.k_norm(a.k_proj(h).view(1, L, nkv, hd).transpose(1, 2))
-        v = a.v_norm(a.v_proj(h).view(1, L, nkv, hd).transpose(1, 2))
+        q = a.q_norm(a.q_proj(h).view(B, L, nh, hd).transpose(1, 2))
+        k = a.k_norm(a.k_proj(h).view(B, L, nkv, hd).transpose(1, 2))
+        v = a.v_norm(a.v_proj(h).view(B, L, nkv, hd).transpose(1, 2))
         cos, sin, half = cos.unsqueeze(1), sin.unsqueeze(1), hd // 2
         q = q * cos + torch.cat((-q[..., half:], q[..., :half]), -1) * sin
         k = k * cos + torch.cat((-k[..., half:], k[..., :half]), -1) * sin
         if nkv != nh:
-            k = k[:, :, None].expand(1, nkv, nh // nkv, L, hd).reshape(1, nh, L, hd)
-            v = v[:, :, None].expand(1, nkv, nh // nkv, L, hd).reshape(1, nh, L, hd)
+            k = k[:, :, None].expand(B, nkv, nh // nkv, L, hd).reshape(B, nh, L, hd)
+            v = v[:, :, None].expand(B, nkv, nh // nkv, L, hd).reshape(B, nh, L, hd)
         w = torch.softmax(torch.matmul(q, k.transpose(2, 3)) * a.scaling + mask, dim=-1)
-        o = torch.matmul(w, v).transpose(1, 2).reshape(1, L, nh * hd)
+        o = torch.matmul(w, v).transpose(1, 2).reshape(B, L, nh * hd)
         return a.o_proj(o)
 
     def forward(self, input_ids, attention_mask):
-        lm, cfg, L = self.lm, self.lm.config, self.length
+        lm, cfg, B, L = self.lm, self.lm.config, self.batch_size, self.length
         x = lm.embed_tokens(input_ids)
         p = lm.ple
         ple = p.per_layer_projection_norm(
             (p.per_layer_model_projection(x) * p.per_layer_model_projection_scale)
-            .view(1, L, cfg.num_hidden_layers, cfg.hidden_size_per_layer_input))
-        pad = ((1.0 - attention_mask) * NEG).view(1, 1, 1, L)
-        masks = {"full_attention": pad, "sliding_attention": pad + self.band}
+            .view(B, L, cfg.num_hidden_layers, cfg.hidden_size_per_layer_input))
+        pad = ((1.0 - attention_mask) * NEG).view(B, 1, 1, L)
         h = x
         for i, layer in enumerate(lm.layers):
             t = cfg.layer_types[i]
             r = h
             h = layer.post_attention_layernorm(self.attention(
-                i, layer.self_attn, layer.input_layernorm(h), masks[t],
+                i, layer.self_attn, layer.input_layernorm(h), pad,
                 getattr(self, f"cos_{t}"), getattr(self, f"sin_{t}")))
             h = r + h
             r = h
@@ -79,8 +76,8 @@ class Encoder(torch.nn.Module):
             h = h + b.post_per_layer_input_norm(b.per_layer_projection(g))
             h = h * layer.layer_scalar
         h = lm.norm(h)
-        h = lm.embedding_projection(h)
         m = attention_mask.unsqueeze(-1)
         pooled = (h * m).sum(1) / m.sum(1)
+        pooled = lm.embedding_projection(pooled)
         pooled = pooled / pooled.abs().amax(-1, keepdim=True)
         return pooled / torch.sqrt((pooled * pooled).sum(-1, keepdim=True))

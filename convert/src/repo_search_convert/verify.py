@@ -25,7 +25,17 @@ import torch.nn.functional as F
 from coremltools.models.compute_plan import MLComputePlan
 
 from .encoder import Encoder
-from .spec import BUCKETS, FUNCTION_PREFIX, MIN_ANE_OPS, MIN_COSINE, REPO_ID, REVISION
+from .spec import (
+    BATCH_BUCKETS,
+    BATCH_FUNCTION_PREFIX,
+    BATCH_SIZE,
+    BUCKETS,
+    FUNCTION_PREFIX,
+    MIN_ANE_OPS,
+    MIN_COSINE,
+    REPO_ID,
+    REVISION,
+)
 
 
 def _device_name(usage) -> str:
@@ -85,8 +95,10 @@ def verify(
             "compiled with it as default.",
         },
         "buckets": {},
+        "batch_buckets": {},
     }
     failures = []
+    refs_by_bucket: dict[int, list[np.ndarray]] = {}
 
     for b in BUCKETS:
         fn = f"{FUNCTION_PREFIX}{b}"
@@ -108,15 +120,17 @@ def verify(
         )
         entry = {
             "function": fn,
-            "convert_seconds": timings[b],
+            "convert_seconds": timings[fn],
             "ops_by_device_cpu_and_ne": counts,
             "total_ops": total,
             "samples": [],
         }
         # Feeds outlive the model: Core ML releases them on its own queue.
         keepalive = []
+        refs = []
         for s in samples[b]:
             ref = _torch_reference(lm, s)
+            refs.append(ref)
             feed = {
                 # numpy-owned copies: views of torch tensors freed on a Core ML
                 # thread segfault the process.
@@ -145,10 +159,45 @@ def verify(
                     f"{fn}: cosine {cos} < {MIN_COSINE} for {s['file']} ({s['tokens']} tokens)"
                 )
             entry["samples"].append(sample_entry)
+        refs_by_bucket[b] = refs
         entry["min_cosine"] = min(s["cosine"] for s in entry["samples"])
         del encoder, cm, keepalive
         gc.collect()
         report["buckets"][str(b)] = entry
+
+    for b in BATCH_BUCKETS:
+        fn = f"{BATCH_FUNCTION_PREFIX}{b}"
+        cm = ct.models.CompiledMLModel(
+            str(mlmodelc), compute_units=ct.ComputeUnit.CPU_AND_GPU, function_name=fn
+        )
+        repeat = (BATCH_SIZE + len(samples[b]) - 1) // len(samples[b])
+        items = (samples[b] * repeat)[:BATCH_SIZE]
+        refs = (refs_by_bucket[b] * repeat)[:BATCH_SIZE]
+        feed = {
+            "input_ids": np.concatenate(
+                [np.array(s["input_ids"].numpy(), dtype=np.int32) for s in items],
+                axis=0,
+            ),
+            "attention_mask": np.concatenate(
+                [np.array(s["attention_mask"].numpy(), dtype=np.float16) for s in items],
+                axis=0,
+            ),
+        }
+        raw = cm.predict(feed)["embedding"]
+        cosines = [float(_unit(raw[i]) @ refs[i]) for i in range(BATCH_SIZE)]
+        min_cos = min(cosines)
+        print(f"{fn} (CPU_AND_GPU): min_cosine={min_cos:.6f}", flush=True)
+        if min_cos < MIN_COSINE:
+            failures.append(f"{fn}: batch min cosine {min_cos} < {MIN_COSINE}")
+        report["batch_buckets"][str(b)] = {
+            "function": fn,
+            "batch_size": BATCH_SIZE,
+            "convert_seconds": timings[fn],
+            "min_cosine": min_cos,
+            "row_cosines": cosines,
+        }
+        del cm, feed
+        gc.collect()
 
     report["passed"] = not failures
     report["failures"] = failures

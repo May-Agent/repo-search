@@ -260,6 +260,17 @@ fn a_batch_of_eight_equals_eight_single_embeds() {
                 let c = cosine(b.as_slice(), s.as_slice());
                 assert!(c > 0.99, "document {i}: GPU batch vs ANE cosine {c}");
             }
+            // Partial batch (< batch_size): trailing padded rows must not affect
+            // real outputs or trigger NaNs in mean pooling.
+            let partial = gpu.embed_tokens_batch(&ids[..3]).unwrap();
+            assert_eq!(partial.len(), 3);
+            for (i, (b, s)) in partial.iter().zip(&singles[..3]).enumerate() {
+                let c = cosine(b.as_slice(), s.as_slice());
+                assert!(
+                    c > 0.99,
+                    "partial document {i}: GPU batch vs ANE cosine {c}"
+                );
+            }
         }
         Err(blocked) => {
             let err = match CoreMlEmbedder::open(&dir, ComputeUnits::CpuAndGpu) {

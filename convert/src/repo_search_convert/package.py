@@ -13,11 +13,14 @@ import zstandard
 
 from .fetch import sha256_file
 from .spec import (
+    BATCH_BUCKETS,
+    BATCH_FUNCTION_PREFIX,
+    BATCH_SIZE,
     BUCKETS,
+    DEFAULT_FUNCTION,
     DOCUMENT_FORMAT,
     EMBEDDING_DIM,
     FUNCTION_PREFIX,
-    DEFAULT_FUNCTION,
     QUERY_FORMAT,
     REPO_ID,
     REVISION,
@@ -36,6 +39,10 @@ ARCHIVE_MANIFEST = {
     "model": REPO_ID,
     "revision": REVISION,
     "functions": {f"{FUNCTION_PREFIX}{b}": b for b in BUCKETS},
+    "batch_functions": {
+        "batch_size": BATCH_SIZE,
+        "functions": {f"{BATCH_FUNCTION_PREFIX}{b}": b for b in BATCH_BUCKETS},
+    },
     "default_function": DEFAULT_FUNCTION,
     "inputs": {
         "input_ids": {"dtype": "int32", "shape": [1, "length"]},

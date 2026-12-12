@@ -11,11 +11,11 @@ use ondevice::{Archive, File, Pin, Sha256};
 /// The published EmbeddingGemma 2 Core ML archive.
 #[rustfmt::skip]
 pub const ARCHIVE: Pin<'static, Archive> = Pin {
-    url: "https://huggingface.co/lexoliu/repo-search-embeddinggemma2-coreml/resolve/5bb9f08270c0e2968d048a0a35e120863f32962c/eg2-coreml-914f7f89-57287aaa.tar.zst",
+    url: "https://huggingface.co/lexoliu/repo-search-embeddinggemma2-coreml/resolve/ca44d510856a9db1579ff0329d7172698d305ab7/eg2-coreml-914f7f89-e1fbc75d.tar.zst",
     sha256: Sha256::from_hex(
-        "57287aaa3fea181447dd2bd378d064aeef77684da0c722302e893dd95e43ab2c",
+        "e1fbc75dfeda85cb0c364d7749c48967024330f30595b4257dfdf70803efb957",
     ),
-    size: 417_260_546,
+    size: 417_358_284,
     kind: Archive,
 };
 
@@ -97,7 +97,7 @@ pub const MODEL_LICENSE: &str = "Apache-2.0";
 
 /// The sequence lengths the model's functions accept, ascending; the
 /// scheduler batches GPU work inside one bucket.
-pub const BUCKETS: [usize; 3] = [128, 256, 512];
+pub const BUCKETS: [usize; 5] = [32, 64, 128, 256, 512];
 
 /// The largest document the model embeds: the largest bucket.
 pub const MAX_TOKENS: usize = BUCKETS[BUCKETS.len() - 1];

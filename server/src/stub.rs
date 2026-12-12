@@ -77,14 +77,17 @@ pub struct Record {
 }
 
 /// The bucket lengths the stub reports and sleeps by.
-pub const BUCKETS: [usize; 3] = [128, 256, 512];
+pub const BUCKETS: [usize; 5] = [32, 64, 128, 256, 512];
+
+/// The largest bucket length the stub accepts.
+const MAX_BUCKET: usize = BUCKETS[BUCKETS.len() - 1];
 
 /// The bucket `tokens` lands in.
 pub fn bucket(tokens: usize) -> usize {
     BUCKETS
         .into_iter()
         .find(|&b| tokens <= b)
-        .unwrap_or_else(|| panic!("{tokens} tokens is over the {}-token cap", BUCKETS[2]))
+        .unwrap_or_else(|| panic!("{tokens} tokens is over the {MAX_BUCKET}-token cap"))
 }
 
 /// A stub's failure; nothing in the stub fails today.
@@ -142,11 +145,10 @@ pub fn encode_ids(text: &str) -> Vec<u32> {
 impl TextEncoder for StubEncoder {
     fn encode(&self, text: &str) -> Result<Vec<u32>, EncodeError> {
         let ids = encode_ids(text);
-        if ids.len() > BUCKETS[2] {
+        if ids.len() > MAX_BUCKET {
             return Err(EncodeError::TooLong(format!(
-                "{} tokens exceeds the {}-token cap",
+                "{} tokens exceeds the {MAX_BUCKET}-token cap",
                 ids.len(),
-                BUCKETS[2]
             )));
         }
         if let Some(hash) = document_hash(text) {

@@ -6,7 +6,7 @@
 
 ## Highlights
 
-- **Apple Neural Engine (ANE) & GPU Co-Scheduling (`repo-search-coreml`)** — On Apple Silicon, a compiled multi-function `.mlmodelc` bundle shares weights across sequence-length buckets (`len_128`, `len_256`, `len_512`) so short code chunks never pay for 512-token padding:
+- **Apple Neural Engine (ANE) & GPU Co-Scheduling (`repo-search-coreml`)** — On Apple Silicon, a compiled multi-function `.mlmodelc` bundle shares weights across sequence-length buckets (`len_32`, `len_64`, `len_128`, `len_256`, `len_512`) and batched GPU functions (`batch8_len_64`..`batch8_len_512`) so short code chunks never pay for 512-token padding and GPU batches read weights once per batch:
   - **`CpuAndNeuralEngine` (ANE)** serves interactive queries and low-power background indexing.
   - **`CpuAndGpu`** accelerates bulk stage-1 indexing only when the host's `ChipClass` (Pro/Max/Ultra vs. base M-series) and real-time thermal/power `gpu_headroom` permit.
 - **Cross-Platform ONNX Runtime Backend (`repo-search-ort`)** — Portable local embedding execution on Linux (`x86_64` and `aarch64`).

@@ -48,7 +48,7 @@ const INBOX: usize = 64;
 
 /// Stage 1 embeds only chunks up to this many tokens; larger chunks wait
 /// for stage 2 at background urgency.
-pub const STAGE1_MAX_TOKENS: usize = BUCKETS[1];
+pub const STAGE1_MAX_TOKENS: usize = 256;
 
 /// The `Priority` urgency stage-1 items embed at.
 const URGENCY_STAGE1: u8 = 3;
