@@ -570,92 +570,115 @@ pub(crate) fn rebuild_text(
 /// the packed document still fits the token cap; larger groups become one
 /// `packed` chunk.
 fn pack(units: Vec<Unit>, src: &str, tokens: &dyn TokenCounter) -> Vec<Chunk> {
-    let mut out = Vec::new();
-    let mut group: Vec<Unit> = Vec::new();
-    let mut gscope = 0;
-    let mut gbytes = 0;
+    let mut out = Vec::with_capacity(units.len());
+    let mut group = PackGroup::default();
     for unit in units {
-        if unit.size < SMALL_BYTES
-            && !group.is_empty()
-            && unit.scope == gscope
-            && gbytes + unit.size <= PACK_BYTES
-            && pack_fits(&group, &unit, src, tokens)
-        {
-            gbytes += unit.size;
-            group.push(unit);
-            continue;
-        }
-        flush_group(&mut out, &mut group);
-        gbytes = 0;
-        if unit.size < SMALL_BYTES {
-            gscope = unit.scope;
-            gbytes = unit.size;
-            group.push(unit);
-        } else {
-            out.push(single(unit));
+        if let Some(unit) = group.try_push(unit, src, tokens) {
+            group.flush(&mut out);
+            if unit.size < SMALL_BYTES {
+                group.start(unit);
+            } else {
+                out.push(single(unit));
+            }
         }
     }
-    flush_group(&mut out, &mut group);
+    group.flush(&mut out);
     out
 }
 
-/// Whether `unit` can join `group` without the packed chunk's document —
-/// the packed title and the members' joined text — exceeding the token cap.
-fn pack_fits(group: &[Unit], unit: &Unit, src: &str, tokens: &dyn TokenCounter) -> bool {
-    let candidates = group.iter().chain(std::iter::once(unit));
-    let title = packed_title(candidates.clone());
-    let mut text = String::new();
-    for (index, unit) in candidates.enumerate() {
-        if index > 0 {
-            text.push('\n');
+/// An open packing group of small same-scope units, keeping its packed title
+/// and joined text incrementally so testing each next candidate never rebuilds
+/// the whole group from scratch.
+#[derive(Default)]
+struct PackGroup {
+    units: Vec<Unit>,
+    scope: u32,
+    bytes: usize,
+    /// Packed title (`path › a, b, c`) built lazily once a second unit is
+    /// tested against the group.
+    title: String,
+    /// Joined text of `units` built lazily alongside `title`; cleared between
+    /// groups so its allocation is reused.
+    text: String,
+}
+
+impl PackGroup {
+    fn start(&mut self, unit: Unit) {
+        debug_assert!(self.units.is_empty());
+        self.scope = unit.scope;
+        self.bytes = unit.size;
+        self.units.push(unit);
+    }
+
+    /// Appends `unit` to the open group if it is small, shares the scope,
+    /// stays within [`PACK_BYTES`] and keeps the packed document within
+    /// [`MAX_TOKENS`]; returns `Some(unit)` otherwise without changing the
+    /// group.
+    fn try_push(&mut self, unit: Unit, src: &str, tokens: &dyn TokenCounter) -> Option<Unit> {
+        if unit.size >= SMALL_BYTES
+            || self.units.is_empty()
+            || unit.scope != self.scope
+            || self.bytes + unit.size > PACK_BYTES
+        {
+            return Some(unit);
         }
-        write_members(
-            src,
-            unit.members.iter().map(|m| (m.bytes.clone(), m.emit())),
-            &mut text,
-        );
-    }
-    tokens.fits(&title, &[&text], MAX_TOKENS)
-}
-
-fn flush_group(out: &mut Vec<Chunk>, group: &mut Vec<Unit>) {
-    if group.len() == 1 {
-        out.push(single(group.remove(0)));
-        return;
-    }
-    if group.len() > 1 {
-        let title = packed_title(group.iter());
-        let lines = *group[0].lines.start()..=*group[group.len() - 1].lines.end();
-        let members = group
-            .iter()
-            .flat_map(|unit| unit.members.iter().cloned())
-            .collect();
-        out.push(Chunk {
-            title,
-            kind: ChunkKind::Packed,
-            lines,
-            members,
-        });
-        group.clear();
-    }
-}
-
-/// `path › a, b, c`: the first title's prefix plus the members' last title
-/// segments joined with `, `.
-fn packed_title<'a>(units: impl Iterator<Item = &'a Unit>) -> String {
-    let mut title = String::new();
-    for (index, unit) in units.enumerate() {
-        let (prefix, last) = unit
+        if self.title.is_empty() {
+            debug_assert!(self.units[0].title.contains(" › "));
+            self.title.push_str(&self.units[0].title);
+            self.text.clear();
+            write_members(
+                src,
+                self.units[0]
+                    .members
+                    .iter()
+                    .map(|m| (m.bytes.clone(), m.emit())),
+                &mut self.text,
+            );
+        }
+        let prev_title_len = self.title.len();
+        let prev_text_len = self.text.len();
+        let (_, last) = unit
             .title
             .rsplit_once(" › ")
             .expect("a chunk title always contains ' › '");
-        if index == 0 {
-            title.push_str(prefix);
+        self.title.push_str(", ");
+        self.title.push_str(last);
+        self.text.push('\n');
+        write_members(
+            src,
+            unit.members.iter().map(|m| (m.bytes.clone(), m.emit())),
+            &mut self.text,
+        );
+        if tokens.fits(&self.title, &[&self.text], MAX_TOKENS) {
+            self.bytes += unit.size;
+            self.units.push(unit);
+            None
+        } else {
+            self.title.truncate(prev_title_len);
+            self.text.truncate(prev_text_len);
+            Some(unit)
         }
-        title.push_str(if index == 0 { " › " } else { ", " });
-        title.push_str(last);
     }
-    title
+
+    fn flush(&mut self, out: &mut Vec<Chunk>) {
+        if self.units.len() == 1 {
+            out.push(single(self.units.remove(0)));
+        } else if self.units.len() > 1 {
+            let title = std::mem::take(&mut self.title);
+            let lines =
+                *self.units[0].lines.start()..=*self.units[self.units.len() - 1].lines.end();
+            let members = self.units.drain(..).flat_map(|unit| unit.members).collect();
+            out.push(Chunk {
+                title,
+                kind: ChunkKind::Packed,
+                lines,
+                members,
+            });
+        }
+        self.title.clear();
+        self.text.clear();
+        self.bytes = 0;
+    }
 }
 
 fn single(unit: Unit) -> Chunk {
@@ -718,6 +741,9 @@ impl<'a> Emitter<'a> {
         let Span { bytes, row } = span;
         let start = bytes.start;
         let body = &self.src[bytes.clone()];
+        if body.is_empty() {
+            return;
+        }
         let start_line = row as u32 + 1;
         let mut title = String::with_capacity(self.path.len() + label.len() + 32);
         // The module-docs chunk keeps the plain `path`; every other unit's
@@ -733,6 +759,28 @@ impl<'a> Emitter<'a> {
         }
         title.push_str(" › ");
         title.push_str(label);
+
+        // Most items fit in one chunk: emit them whole without computing a
+        // collapsed signature prefix or running the line splitter.
+        if body.len() <= MAX_BYTES && self.tokens.fits(&title, &[body], MAX_TOKENS) {
+            let newlines = body.as_bytes().iter().filter(|&&b| b == b'\n').count() as u32;
+            let end_line = start_line + newlines.saturating_sub(u32::from(body.ends_with('\n')));
+            let mut members = SmallVec::new();
+            members.push(Member {
+                bytes,
+                kind: member,
+                symbol,
+            });
+            self.units.push(Unit {
+                scope: ctx.last().map_or(0, |frame| frame.scope),
+                lines: start_line..=end_line,
+                title,
+                kind,
+                members,
+                size: body.len(),
+            });
+            return;
+        }
 
         let signature_text = signature
             .as_ref()
@@ -1083,5 +1131,147 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Items that fit whole take the fast path and never invoke `count()`
+    /// (for `signature_cut`); items that split still compute the signature cut.
+    #[test]
+    fn emitter_fast_path_skips_signature_cut_when_whole_item_fits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::{ChunkKind, Emitter, Item, MemberKind, Span};
+
+        struct Spy {
+            counts: AtomicUsize,
+            unit: usize,
+        }
+
+        impl TokenCounter for Spy {
+            fn count(&self, text: &str) -> usize {
+                self.counts.fetch_add(1, Ordering::Relaxed);
+                text.len() / self.unit
+            }
+
+            fn fits(&self, title: &str, text: &[&str], max: usize) -> bool {
+                (title.len() + text.iter().map(|part| part.len()).sum::<usize>()) / self.unit <= max
+            }
+
+            fn fit_end(&self, title: &str, text: &[&str], max: usize) -> Option<usize> {
+                if self.fits(title, text, max) {
+                    return None;
+                }
+                let honest = max.saturating_mul(self.unit).saturating_sub(title.len());
+                Some(honest)
+            }
+
+            fn document_tokens(&self, title: &str, text: &str) -> usize {
+                (title.len() + text.len()) / self.unit
+            }
+        }
+
+        let small_src = "fn small() -> usize {\n    42\n}\n";
+        let spy = Spy {
+            counts: AtomicUsize::new(0),
+            unit: 4,
+        };
+        let mut emitter = Emitter::new("src/lib.rs", small_src, &spy, None);
+        emitter.emit(
+            Span {
+                bytes: 0..small_src.len() - 1,
+                row: 0,
+            },
+            &[],
+            "fn small",
+            ChunkKind::Config,
+            Item {
+                kind: MemberKind::Config,
+                symbol: "small".into(),
+                signature: Some(0..21),
+            },
+        );
+        let chunks = emitter.finish();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].title, "src/lib.rs › fn small");
+        assert_eq!(chunks[0].lines, 1..=3);
+        assert_eq!(
+            spy.counts.load(Ordering::Relaxed),
+            0,
+            "whole-item fast path must not invoke signature_cut / count()"
+        );
+
+        let big_src = format!("fn big() {{\n{}}}\n", "    let x = 1;\n".repeat(250));
+        let spy = Spy {
+            counts: AtomicUsize::new(0),
+            unit: 4,
+        };
+        let mut emitter = Emitter::new("src/lib.rs", &big_src, &spy, None);
+        emitter.emit(
+            Span {
+                bytes: 0..big_src.len() - 1,
+                row: 0,
+            },
+            &[],
+            "fn big",
+            ChunkKind::Config,
+            Item {
+                kind: MemberKind::Config,
+                symbol: "big".into(),
+                signature: Some(0..9),
+            },
+        );
+        let chunks = emitter.finish();
+        assert!(chunks.len() > 1);
+        assert!(
+            spy.counts.load(Ordering::Relaxed) > 0,
+            "split items must still compute signature_cut"
+        );
+        let mut part2 = String::new();
+        chunks[1].write_text(&big_src, &mut part2);
+        assert!(part2.starts_with("fn big() …\n"));
+    }
+
+    /// Incremental packing splits a group when `tokens.fits` rejects a
+    /// candidate and preserves exact titles, lines and texts.
+    #[test]
+    fn pack_respects_token_cap_rejection() {
+        use super::{ChunkKind, Emitter, Item, MemberKind, Span};
+
+        // 1 token per byte: `MAX_TOKENS` (512) binds well below `PACK_BYTES` (1200).
+        let tokens = SkewedEnd { unit: 1, skew: 0 };
+        let item = "x".repeat(200);
+        let src = format!("{item}\n{item}\n{item}\n");
+        let mut emitter = Emitter::new("src/lib.rs", &src, &tokens, None);
+        for i in 0..3 {
+            let start = i * (item.len() + 1);
+            emitter.emit(
+                Span {
+                    bytes: start..start + item.len(),
+                    row: i,
+                },
+                &[],
+                &format!("k{i}"),
+                ChunkKind::Config,
+                Item {
+                    kind: MemberKind::Config,
+                    symbol: format!("k{i}"),
+                    signature: None,
+                },
+            );
+        }
+        let chunks = emitter.finish();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].kind, ChunkKind::Packed);
+        assert_eq!(chunks[0].title, "src/lib.rs › k0, k1");
+        assert_eq!(chunks[0].lines, 1..=2);
+        let mut text0 = String::new();
+        chunks[0].write_text(&src, &mut text0);
+        assert_eq!(text0, format!("{item}\n{item}"));
+
+        assert_eq!(chunks[1].kind, ChunkKind::Config);
+        assert_eq!(chunks[1].title, "src/lib.rs › k2");
+        assert_eq!(chunks[1].lines, 3..=3);
+        let mut text1 = String::new();
+        chunks[1].write_text(&src, &mut text1);
+        assert_eq!(text1, item);
     }
 }

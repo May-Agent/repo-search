@@ -63,7 +63,7 @@ impl PromptCounter {
     /// When the tokenizer cannot encode the empty string used to measure
     /// its added special tokens.
     pub fn of(tokenizer: Tokenizer) -> Result<Self, tokenizers::Error> {
-        let specials = tokenizer.encode("", true)?.len();
+        let specials = tokenizer.encode_fast("", true)?.len();
         Ok(Self {
             tokenizer,
             specials,
@@ -114,6 +114,19 @@ impl PromptCounter {
         prompt
     }
 
+    /// Formats `title` and `text` under [`DOCUMENT`] with exact pre-allocation.
+    fn format_document(title: &str, text: &[&str], bytes: usize) -> String {
+        let mut doc = String::with_capacity(bytes);
+        doc.push_str(DOCUMENT.before);
+        doc.push_str(title);
+        doc.push_str(DOCUMENT.between);
+        for part in text {
+            doc.push_str(part);
+        }
+        doc.push_str(DOCUMENT.after);
+        doc
+    }
+
     /// The document `title` and `text` encode to, when the byte bound
     /// does not decide it first: `None` when it fits `max` tokens, else
     /// the formatted prompt.
@@ -124,22 +137,14 @@ impl PromptCounter {
         if bytes + self.specials <= max {
             return None;
         }
-        let mut doc = String::with_capacity(bytes);
-        doc.push_str(DOCUMENT.before);
-        doc.push_str(title);
-        doc.push_str(DOCUMENT.between);
-        for part in text {
-            doc.push_str(part);
-        }
-        doc.push_str(DOCUMENT.after);
-        Some(doc)
+        Some(Self::format_document(title, text, bytes))
     }
 }
 
 impl TokenCounter for PromptCounter {
     fn count(&self, text: &str) -> usize {
         self.tokenizer
-            .encode(text, true)
+            .encode_fast(text, true)
             .expect("a loaded tokenizer encodes every input")
             .len()
     }
@@ -171,6 +176,7 @@ impl TokenCounter for PromptCounter {
     }
 
     fn document_tokens(&self, title: &str, text: &str) -> usize {
-        self.count(&DOCUMENT.format(title, text))
+        let bytes = DOCUMENT.bytes(title, &[text]);
+        self.count(&Self::format_document(title, &[text], bytes))
     }
 }

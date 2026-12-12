@@ -5,9 +5,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use ignore::WalkBuilder;
+use ignore::{ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 
 use super::{Error, PendingChunk, SkipReason, Skipped};
 use crate::TokenCounter;
@@ -48,53 +50,32 @@ use crate::store::{
 /// are switched off.
 const RESERVED_DIRS: [&str; 1] = [".git"];
 
-/// The chunkers that carry state across files: the tree-sitter parsers
-/// are reused, the documentation and configuration chunkers are stateless.
+/// The chunkers that carry state across files: tree-sitter parsers are
+/// initialized lazily on first use per worker and reused across files; the
+/// documentation and configuration chunkers are stateless.
+#[derive(Default)]
 struct Chunkers {
     #[cfg(feature = "lang-c")]
-    c: Chunker<C>,
+    c: Option<Chunker<C>>,
     #[cfg(feature = "lang-cpp")]
-    cpp: Chunker<Cpp>,
+    cpp: Option<Chunker<Cpp>>,
     #[cfg(feature = "lang-go")]
-    go: Chunker<Go>,
+    go: Option<Chunker<Go>>,
     #[cfg(feature = "lang-javascript")]
-    javascript: Chunker<JavaScript>,
+    javascript: Option<Chunker<JavaScript>>,
     #[cfg(feature = "lang-python")]
-    python: Chunker<Python>,
+    python: Option<Chunker<Python>>,
     #[cfg(feature = "lang-rust")]
-    rust: Chunker<Rust>,
+    rust: Option<Chunker<Rust>>,
     #[cfg(feature = "lang-swift")]
-    swift: Chunker<Swift>,
+    swift: Option<Chunker<Swift>>,
     #[cfg(feature = "lang-typescript")]
-    typescript: Chunker<TypeScript>,
+    typescript: Option<Chunker<TypeScript>>,
     #[cfg(feature = "lang-typescript")]
-    tsx: Chunker<Tsx>,
+    tsx: Option<Chunker<Tsx>>,
 }
 
 impl Chunkers {
-    fn new() -> Self {
-        Self {
-            #[cfg(feature = "lang-c")]
-            c: Chunker::new(C),
-            #[cfg(feature = "lang-cpp")]
-            cpp: Chunker::new(Cpp),
-            #[cfg(feature = "lang-go")]
-            go: Chunker::new(Go),
-            #[cfg(feature = "lang-javascript")]
-            javascript: Chunker::new(JavaScript),
-            #[cfg(feature = "lang-python")]
-            python: Chunker::new(Python),
-            #[cfg(feature = "lang-rust")]
-            rust: Chunker::new(Rust),
-            #[cfg(feature = "lang-swift")]
-            swift: Chunker::new(Swift),
-            #[cfg(feature = "lang-typescript")]
-            typescript: Chunker::new(TypeScript),
-            #[cfg(feature = "lang-typescript")]
-            tsx: Chunker::new(Tsx),
-        }
-    }
-
     /// The records of `src` plus each chunk's text, in chunk order.
     fn chunk(
         &mut self,
@@ -105,23 +86,70 @@ impl Chunkers {
     ) -> Result<Vec<(ChunkRecord, String)>, chunk::Error> {
         match language {
             #[cfg(feature = "lang-c")]
-            Language::C => chunk_with(&mut self.c, path, src, tokens),
+            Language::C => chunk_with(
+                self.c.get_or_insert_with(|| Chunker::new(C)),
+                path,
+                src,
+                tokens,
+            ),
             #[cfg(feature = "lang-cpp")]
-            Language::Cpp => chunk_with(&mut self.cpp, path, src, tokens),
+            Language::Cpp => chunk_with(
+                self.cpp.get_or_insert_with(|| Chunker::new(Cpp)),
+                path,
+                src,
+                tokens,
+            ),
             #[cfg(feature = "lang-go")]
-            Language::Go => chunk_with(&mut self.go, path, src, tokens),
+            Language::Go => chunk_with(
+                self.go.get_or_insert_with(|| Chunker::new(Go)),
+                path,
+                src,
+                tokens,
+            ),
             #[cfg(feature = "lang-javascript")]
-            Language::JavaScript => chunk_with(&mut self.javascript, path, src, tokens),
+            Language::JavaScript => chunk_with(
+                self.javascript
+                    .get_or_insert_with(|| Chunker::new(JavaScript)),
+                path,
+                src,
+                tokens,
+            ),
             #[cfg(feature = "lang-python")]
-            Language::Python => chunk_with(&mut self.python, path, src, tokens),
+            Language::Python => chunk_with(
+                self.python.get_or_insert_with(|| Chunker::new(Python)),
+                path,
+                src,
+                tokens,
+            ),
             #[cfg(feature = "lang-rust")]
-            Language::Rust => chunk_with(&mut self.rust, path, src, tokens),
+            Language::Rust => chunk_with(
+                self.rust.get_or_insert_with(|| Chunker::new(Rust)),
+                path,
+                src,
+                tokens,
+            ),
             #[cfg(feature = "lang-swift")]
-            Language::Swift => chunk_with(&mut self.swift, path, src, tokens),
+            Language::Swift => chunk_with(
+                self.swift.get_or_insert_with(|| Chunker::new(Swift)),
+                path,
+                src,
+                tokens,
+            ),
             #[cfg(feature = "lang-typescript")]
-            Language::TypeScript => chunk_with(&mut self.typescript, path, src, tokens),
+            Language::TypeScript => chunk_with(
+                self.typescript
+                    .get_or_insert_with(|| Chunker::new(TypeScript)),
+                path,
+                src,
+                tokens,
+            ),
             #[cfg(feature = "lang-typescript")]
-            Language::Tsx => chunk_with(&mut self.tsx, path, src, tokens),
+            Language::Tsx => chunk_with(
+                self.tsx.get_or_insert_with(|| Chunker::new(Tsx)),
+                path,
+                src,
+                tokens,
+            ),
             Language::Doc(format) => chunk_with(&mut DocChunker::new(format), path, src, tokens),
             Language::Config(format) => {
                 chunk_with(&mut ConfigChunker::new(format), path, src, tokens)
@@ -202,17 +230,26 @@ impl Plan {
     }
 }
 
-/// A file under the root that passed the filters: worktree-relative path,
-/// language and fingerprint minus the content hash.
-struct Candidate {
-    rel: String,
-    language: Language,
+/// Stat fingerprint of a supported regular file, minus its content hash.
+struct Fingerprint {
     size: u64,
     mtime_ns: i64,
     inode: u64,
 }
 
-impl Candidate {
+impl Fingerprint {
+    fn from_meta(rel: &str, meta: &fs::Metadata) -> Result<Self, Error> {
+        let mtime_ns = mtime_ns(meta).ok_or_else(|| Error::Mtime {
+            path: rel.to_owned(),
+            secs: meta.mtime(),
+        })?;
+        Ok(Self {
+            size: meta.len(),
+            mtime_ns,
+            inode: meta.ino(),
+        })
+    }
+
     fn matches(&self, state: &FileState) -> bool {
         self.size == state.size && self.mtime_ns == state.mtime_ns && self.inode == state.inode
     }
@@ -221,21 +258,106 @@ impl Candidate {
 /// One file's chunking outcome: its records and texts, or the failure.
 type Chunked = Result<Vec<(ChunkRecord, String)>, chunk::Error>;
 
-/// What the fingerprint pass decided for one candidate.
-enum Work {
-    /// Unchanged (or vanished mid-pass): stays stored as it is.
+/// What a streaming scan worker decided for one file, ready to be folded into
+/// [`Plan`] in sorted path order.
+enum Outcome {
+    /// Vanished or non-regular at stat time: not scanned, not live.
+    NotAFile,
+    /// Unchanged fingerprint: scanned, stays stored as it is.
     Live,
+    /// Deleted between stat and read: scanned, not live (so removed).
+    VanishedAfterStat,
     /// Same bytes, moved fingerprint: stored chunks stay.
     Restamp(FileState),
-    /// Re-chunk: its new state and source, and the file's index in `jobs`.
-    Chunk(FileState, String, usize),
     /// Recorded as unchunkable with this fingerprint: stays as it is.
     KeepUnchunkable(UnchunkableReason),
     /// Recorded as unchunkable, same bytes, moved fingerprint.
     RestampUnchunkable(FileState, UnchunkableReason),
     /// Newly found not to be UTF-8.
     NotUtf8(FileState),
+    /// Re-chunked (or failed to parse); file source was already dropped.
+    Chunked(FileState, Chunked),
 }
+
+/// Shared read-only inputs for every scan worker thread.
+#[derive(Clone, Copy)]
+struct ScanCtx<'a> {
+    root: &'a Path,
+    stored: &'a HashMap<String, FileState>,
+    recorded: &'a HashMap<String, Unchunkable>,
+    tokens: &'a dyn TokenCounter,
+}
+
+impl ScanCtx<'_> {
+    /// Diffs one regular supported file's stat fingerprint against the index,
+    /// and when needed reads, hashes, validates UTF-8 and chunks it on the
+    /// calling worker thread so its source buffer is dropped immediately.
+    fn process_file(
+        self,
+        full_path: &Path,
+        rel: &str,
+        language: Language,
+        fp: Fingerprint,
+        chunkers: &mut Chunkers,
+    ) -> Result<Outcome, Error> {
+        let previous = self.stored.get(rel);
+        let failed = self.recorded.get(rel);
+        if previous.is_some_and(|state| fp.matches(state)) {
+            return Ok(Outcome::Live);
+        }
+        if let Some(record) = failed.filter(|record| fp.matches(&record.state)) {
+            return Ok(Outcome::KeepUnchunkable(record.reason.clone()));
+        }
+        let bytes = match fs::read(full_path) {
+            Ok(bytes) => bytes,
+            // Deleted between the stat and the read: a deletion like any
+            // other, so it is left out of `live` and removed below.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Outcome::VanishedAfterStat);
+            }
+            Err(source) => {
+                return Err(Error::Io {
+                    path: rel.to_owned(),
+                    source,
+                });
+            }
+        };
+        let content_hash = ContentHash::of_file(&bytes);
+        let state = FileState {
+            path: rel.to_owned(),
+            size: fp.size,
+            mtime_ns: fp.mtime_ns,
+            inode: fp.inode,
+            content_hash,
+        };
+        if previous.is_some_and(|old| old.content_hash == content_hash) {
+            return Ok(Outcome::Restamp(state));
+        }
+        if let Some(record) = failed.filter(|record| record.state.content_hash == content_hash) {
+            return Ok(Outcome::RestampUnchunkable(state, record.reason.clone()));
+        }
+        let Ok(src) = String::from_utf8(bytes) else {
+            tracing::warn!(path = %rel, "recording a file that is not valid UTF-8");
+            return Ok(Outcome::NotUtf8(state));
+        };
+        let chunked = chunkers.chunk(language, rel, &src, self.tokens);
+        Ok(Outcome::Chunked(state, chunked))
+    }
+}
+
+/// Host parallelism for worker pools.
+fn available_parallelism() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
+/// Everything the parallel scan produced, sorted by path.
+struct Scanned {
+    outcomes: Vec<(String, Outcome)>,
+    skipped: Vec<Skipped>,
+}
+
+/// Rebuilt chunks of one file, or the read failure.
+type FileChunks = Result<Vec<PendingChunk>, Error>;
 
 /// Lists `root`'s files and diffs them against `stored`, the chunked files,
 /// and `recorded`, the files that failed to chunk.
@@ -245,15 +367,34 @@ pub(super) fn plan(
     recorded: HashMap<String, Unchunkable>,
     tokens: &dyn TokenCounter,
 ) -> Result<Plan, Error> {
-    let Walked {
-        candidates,
-        skipped,
-    } = list(root)?;
+    let ctx = ScanCtx {
+        root,
+        stored: &stored,
+        recorded: &recorded,
+        tokens,
+    };
+    let Scanned { outcomes, skipped } = match tracked_paths(root) {
+        Some(listed) => {
+            let TrackedPaths { entries, skipped } = listed?;
+            scan_tracked(ctx, entries, skipped)?
+        }
+        None => scan_walk(ctx)?,
+    };
+    Ok(assemble_plan(outcomes, skipped, stored, recorded))
+}
+
+/// Folds `outcomes` (in sorted path order) into a deterministic [`Plan`].
+fn assemble_plan(
+    outcomes: Vec<(String, Outcome)>,
+    skipped: Vec<Skipped>,
+    stored: HashMap<String, FileState>,
+    recorded: HashMap<String, Unchunkable>,
+) -> Plan {
     let mut plan = Plan {
         changes: Vec::new(),
         texts: HashMap::new(),
         restamped: Vec::new(),
-        files_scanned: candidates.len() as u64,
+        files_scanned: 0,
         files_added: 0,
         files_modified: 0,
         files_removed: 0,
@@ -263,139 +404,65 @@ pub(super) fn plan(
     };
     // Paths whose stored rows this pass keeps, rewrites or replaces; any
     // other stored path is gone.
-    let mut live: HashSet<String> = HashSet::with_capacity(candidates.len());
-    // First the fingerprint diff decides every file's fate and reads the
-    // ones that need chunking.
-    let mut work = Vec::with_capacity(candidates.len());
-    let mut jobs = Vec::new();
-    for cand in candidates {
-        let previous = stored.get(&cand.rel);
-        let failed = recorded.get(&cand.rel);
-        if previous.filter(|state| cand.matches(state)).is_some() {
-            live.insert(cand.rel.clone());
-            work.push((cand, Work::Live));
-            continue;
-        }
-        if let Some(record) = failed.filter(|record| cand.matches(&record.state)) {
-            live.insert(cand.rel.clone());
-            let reason = record.reason.clone();
-            work.push((cand, Work::KeepUnchunkable(reason)));
-            continue;
-        }
-        let bytes = match fs::read(root.join(&cand.rel)) {
-            Ok(bytes) => bytes,
-            // Deleted between the stat and the read: a deletion like any
-            // other, so it is left out of `live` and removed below.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                work.push((cand, Work::Live));
-                continue;
+    let mut live: HashSet<String> = HashSet::with_capacity(outcomes.len());
+    for (rel, outcome) in outcomes {
+        match outcome {
+            Outcome::NotAFile => {}
+            Outcome::VanishedAfterStat => {
+                plan.files_scanned += 1;
             }
-            Err(source) => {
-                return Err(Error::Io {
-                    path: cand.rel,
-                    source,
-                });
+            Outcome::Live => {
+                plan.files_scanned += 1;
+                live.insert(rel);
             }
-        };
-        let content_hash = ContentHash::of_file(&bytes);
-        let state = FileState {
-            path: cand.rel.clone(),
-            size: cand.size,
-            mtime_ns: cand.mtime_ns,
-            inode: cand.inode,
-            content_hash,
-        };
-        if previous.is_some_and(|old| old.content_hash == content_hash) {
-            live.insert(cand.rel.clone());
-            plan.files_restamped += 1;
-            work.push((cand, Work::Restamp(state)));
-            continue;
-        }
-        if let Some(record) = failed.filter(|record| record.state.content_hash == content_hash) {
-            live.insert(cand.rel.clone());
-            plan.files_restamped += 1;
-            let reason = record.reason.clone();
-            work.push((cand, Work::RestampUnchunkable(state, reason)));
-            continue;
-        }
-        let Ok(src) = String::from_utf8(bytes) else {
-            tracing::warn!(path = %cand.rel, "recording a file that is not valid UTF-8");
-            live.insert(cand.rel.clone());
-            work.push((cand, Work::NotUtf8(state)));
-            continue;
-        };
-        jobs.push(work.len());
-        work.push((cand, Work::Chunk(state, src, jobs.len() - 1)));
-    }
-    // The files to chunk go to a worker per core, each with its own
-    // chunkers; chunk order is preserved by job index.
-    plan.files_chunked = jobs.len() as u64;
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(jobs.len());
-    let per_worker: Vec<Vec<(usize, Chunked)>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut chunkers = Chunkers::new();
-                    let mut out = Vec::new();
-                    loop {
-                        let job = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if job >= jobs.len() {
-                            break;
-                        }
-                        let (cand, work) = &work[jobs[job]];
-                        let Work::Chunk(_, src, _) = work else {
-                            unreachable!("jobs holds only Chunk entries")
-                        };
-                        out.push((job, chunkers.chunk(cand.language, &cand.rel, src, tokens)));
-                    }
-                    out
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    let mut results: Vec<Option<Chunked>> = (0..jobs.len()).map(|_| None).collect();
-    for done in per_worker {
-        for (job, result) in done {
-            results[job] = Some(result);
-        }
-    }
-    for (cand, item) in work {
-        match item {
-            Work::Live => {}
-            Work::Restamp(state) => {
+            Outcome::Restamp(state) => {
+                plan.files_scanned += 1;
+                plan.files_restamped += 1;
+                live.insert(rel);
                 plan.restamped.push(state.path.clone());
                 plan.changes.push(FileChange::Restamp(state));
             }
-            Work::KeepUnchunkable(reason) => plan.skipped.push(Skipped {
-                path: cand.rel,
-                reason: reason.into(),
-            }),
-            Work::RestampUnchunkable(state, reason) => {
+            Outcome::KeepUnchunkable(reason) => {
+                plan.files_scanned += 1;
+                live.insert(rel.clone());
                 plan.skipped.push(Skipped {
-                    path: cand.rel,
+                    path: rel,
+                    reason: reason.into(),
+                });
+            }
+            Outcome::RestampUnchunkable(state, reason) => {
+                plan.files_scanned += 1;
+                plan.files_restamped += 1;
+                live.insert(rel.clone());
+                plan.skipped.push(Skipped {
+                    path: rel,
                     reason: reason.into(),
                 });
                 plan.changes.push(FileChange::RestampUnchunkable(state));
             }
-            Work::NotUtf8(state) => plan.unchunkable(
-                stored.contains_key(&cand.rel),
-                Unchunkable {
-                    state,
-                    reason: UnchunkableReason::NotUtf8,
-                },
-            ),
-            Work::Chunk(state, _src, job) => {
-                let chunked = match results[job].take().expect("every job ran") {
+            Outcome::NotUtf8(state) => {
+                plan.files_scanned += 1;
+                let was_chunked = stored.contains_key(&rel);
+                live.insert(rel);
+                plan.unchunkable(
+                    was_chunked,
+                    Unchunkable {
+                        state,
+                        reason: UnchunkableReason::NotUtf8,
+                    },
+                );
+            }
+            Outcome::Chunked(state, chunked) => {
+                plan.files_scanned += 1;
+                plan.files_chunked += 1;
+                let chunked = match chunked {
                     Ok(chunked) => chunked,
                     Err(error) => {
-                        tracing::warn!(path = %cand.rel, %error, "recording a file that does not parse");
-                        live.insert(cand.rel.clone());
+                        tracing::warn!(path = %rel, %error, "recording a file that does not parse");
+                        let was_chunked = stored.contains_key(&rel);
+                        live.insert(rel);
                         plan.unchunkable(
-                            stored.contains_key(&cand.rel),
+                            was_chunked,
                             Unchunkable {
                                 state,
                                 reason: UnchunkableReason::Malformed(error.to_string()),
@@ -409,7 +476,7 @@ pub(super) fn plan(
                     plan.texts
                         .entry(record.content_hash)
                         .or_insert_with(|| PendingChunk {
-                            path: cand.rel.clone(),
+                            path: rel.clone(),
                             title: record.title.clone(),
                             lines: record.lines.clone(),
                             content_hash: record.content_hash,
@@ -417,12 +484,12 @@ pub(super) fn plan(
                         });
                     records.push(record);
                 }
-                if stored.contains_key(&cand.rel) {
+                if stored.contains_key(&rel) {
                     plan.files_modified += 1;
                 } else {
                     plan.files_added += 1;
                 }
-                live.insert(cand.rel);
+                live.insert(rel);
                 plan.changes.push(FileChange::Replace(state, records));
             }
         }
@@ -440,7 +507,7 @@ pub(super) fn plan(
     plan.files_removed += gone.iter().filter(|p| stored.contains_key(*p)).count() as u64;
     plan.changes
         .extend(gone.into_iter().map(FileChange::Remove));
-    Ok(plan)
+    plan
 }
 
 /// Rebuilds the text of stored chunks from their files' bytes and byte
@@ -448,38 +515,112 @@ pub(super) fn plan(
 /// stored rows are the truth; the hash check only guards against a file
 /// rewritten in the meantime, whose chunks are then left out and handled by
 /// the next pass (as are files deleted in the meantime). Each file is read
-/// and validated once, however many of its chunks are rebuilt.
+/// and validated once, however many of its chunks are rebuilt; multiple files
+/// are processed in parallel while preserving sorted-path order.
 pub(super) fn read_chunks(
     root: &Path,
     mut stored: Vec<StoredChunk>,
 ) -> Result<Vec<PendingChunk>, Error> {
+    if stored.is_empty() {
+        return Ok(Vec::new());
+    }
     stored.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut out = Vec::with_capacity(stored.len());
-    let mut file: Option<(String, Option<String>)> = None;
+    let mut groups: Vec<Vec<StoredChunk>> = Vec::new();
     for chunk in stored {
-        if file.as_ref().is_none_or(|(path, _)| *path != chunk.path) {
-            match fs::read(root.join(&chunk.path)) {
-                Ok(bytes) => {
-                    file = Some((chunk.path.clone(), String::from_utf8(bytes).ok()));
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    file = None;
-                    continue;
-                }
-                Err(source) => {
-                    return Err(Error::Io {
-                        path: chunk.path,
-                        source,
-                    });
-                }
+        if let Some(last) = groups.last_mut().filter(|g| g[0].path == chunk.path) {
+            last.push(chunk);
+        } else {
+            groups.push(vec![chunk]);
+        }
+    }
+    if groups.len() == 1 {
+        let mut path_buf = PathBuf::with_capacity(root.as_os_str().len() + 128);
+        return read_file_chunks(root, groups.remove(0), &mut path_buf);
+    }
+    let group_count = groups.len();
+    let workers = available_parallelism().min(group_count);
+    let queue = Mutex::new(groups.into_iter().enumerate());
+    let failed = AtomicBool::new(false);
+    let per_worker: Vec<Vec<(usize, FileChunks)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut path_buf = PathBuf::with_capacity(root.as_os_str().len() + 128);
+                    let mut done = Vec::new();
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let next = queue.lock().expect("read_chunks queue not poisoned").next();
+                        let Some((idx, chunks)) = next else {
+                            break;
+                        };
+                        let res = read_file_chunks(root, chunks, &mut path_buf);
+                        if res.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                            done.push((idx, res));
+                            break;
+                        }
+                        done.push((idx, res));
+                    }
+                    done
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("read_chunks worker"))
+            .collect()
+    });
+    let mut slots: Vec<Option<FileChunks>> = (0..group_count).map(|_| None).collect();
+    for worker_done in per_worker {
+        for (idx, res) in worker_done {
+            slots[idx] = Some(res);
+        }
+    }
+    if failed.load(Ordering::Relaxed) {
+        for slot in slots {
+            if let Some(Err(err)) = slot {
+                return Err(err);
             }
         }
-        let Some((_, Some(src))) = file.as_ref().filter(|(path, _)| *path == chunk.path) else {
-            continue;
-        };
-        let Some(text) =
-            chunk::rebuild_text(src, chunk.members.iter().map(|m| (m.bytes.clone(), m.kind)))
-        else {
+        unreachable!("failed flag is set only when an Err was pushed");
+    }
+    let mut out = Vec::new();
+    for slot in slots {
+        out.extend(slot.expect("every group ran").expect("checked no errors"));
+    }
+    Ok(out)
+}
+
+/// Reads one file once and rebuilds all of its `chunks`.
+fn read_file_chunks(
+    root: &Path,
+    chunks: Vec<StoredChunk>,
+    path_buf: &mut PathBuf,
+) -> Result<Vec<PendingChunk>, Error> {
+    path_buf.clear();
+    path_buf.push(root);
+    path_buf.push(&chunks[0].path);
+    let bytes = match fs::read(&*path_buf) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(Error::Io {
+                path: chunks.into_iter().next().expect("non-empty group").path,
+                source,
+            });
+        }
+    };
+    let Ok(src) = String::from_utf8(bytes) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let Some(text) = chunk::rebuild_text(
+            &src,
+            chunk.members.iter().map(|m| (m.bytes.clone(), m.kind)),
+        ) else {
             continue;
         };
         if ContentHash::of_chunk(&chunk.title, &text) != chunk.content_hash {
@@ -496,11 +637,10 @@ pub(super) fn read_chunks(
     Ok(out)
 }
 
-/// What the listing found.
-struct Walked {
-    /// Every supported file under the root, sorted by path.
-    candidates: Vec<Candidate>,
-    /// Files the listing could not index.
+/// Supported regular-file entries read from the git index, sorted and deduped
+/// by path, before any `lstat`.
+struct TrackedPaths {
+    entries: Vec<(String, Language)>,
     skipped: Vec<Skipped>,
 }
 
@@ -514,21 +654,11 @@ fn is_vanished(err: &ignore::Error) -> bool {
             .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
-/// The files a pass looks at: `root`'s git-tracked files when it is inside
-/// a git worktree, else the filtered walk's.
-fn list(root: &Path) -> Result<Walked, Error> {
-    match tracked(root) {
-        Some(listed) => listed,
-        None => walk_once(root),
-    }
-}
-
 /// `root`'s git index entries: `None` when `root` is not inside a git
 /// worktree (or the worktree's index cannot be read as files), else the
-/// tracked regular files under it. Untracked and ignored files are never
-/// listed; an entry that has no file on disk — deleted, or a path now held
-/// by a directory or a symlink — is skipped.
-fn tracked(root: &Path) -> Option<Result<Walked, Error>> {
+/// supported tracked paths under it, sorted and deduplicated across conflict
+/// stages without touching the filesystem.
+fn tracked_paths(root: &Path) -> Option<Result<TrackedPaths, Error>> {
     let repo = git2::Repository::discover(root).ok()?;
     let workdir = repo.workdir()?;
     // `root` is `workdir` or under it; the prefix in the index's
@@ -539,20 +669,19 @@ fn tracked(root: &Path) -> Option<Result<Walked, Error>> {
         .and_then(|(root, workdir)| root.strip_prefix(&workdir).ok().map(|p| p.to_owned()))
         .and_then(|prefix| rel_string(&prefix))?;
     Some((|| {
-        // The index is sorted by path; a set dedups a conflicted entry's
-        // stages and keeps the order.
-        let mut paths = std::collections::BTreeSet::new();
+        let index = repo.index()?;
+        let mut entries: Vec<(String, Language)> = Vec::with_capacity(index.len());
         let mut skipped = Vec::new();
-        for entry in repo.index()?.iter() {
+        let file_modes = [
+            git2::FileMode::Blob,
+            git2::FileMode::BlobGroupWritable,
+            git2::FileMode::BlobExecutable,
+        ]
+        .map(u32::from);
+        for entry in index.iter() {
             // A regular file only: a gitlink, symlink or tree entry has no
             // bytes of its own.
-            let file = [
-                git2::FileMode::Blob,
-                git2::FileMode::BlobGroupWritable,
-                git2::FileMode::BlobExecutable,
-            ]
-            .map(u32::from);
-            if !file.contains(&entry.mode) {
+            if !file_modes.contains(&entry.mode) {
                 continue;
             }
             let Ok(path) = str::from_utf8(&entry.path) else {
@@ -574,119 +703,254 @@ fn tracked(root: &Path) -> Option<Result<Walked, Error>> {
                     None => continue,
                 }
             };
-            paths.insert(rel.to_owned());
-        }
-        let mut candidates = Vec::with_capacity(paths.len());
-        for rel in paths {
-            match candidate(root, &rel) {
-                Ok(Some(cand)) => candidates.push(cand),
-                Ok(None) => {}
-                Err(error) => return Err(error),
+            // Filter unsupported extensions before allocating or stat'ing.
+            let Some(language) = Language::of_path(Path::new(rel)) else {
+                continue;
+            };
+            // Conflicted entries appear consecutively across stages in the git
+            // index; skip duplicates before allocating.
+            if entries.last().is_some_and(|(prev, _)| prev == rel) {
+                continue;
             }
+            entries.push((rel.to_owned(), language));
         }
-        Ok(Walked {
-            candidates,
-            skipped,
-        })
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        entries.dedup_by(|a, b| a.0 == b.0);
+        Ok(TrackedPaths { entries, skipped })
     })())
 }
 
-/// The candidate `rel` under `root` makes: `None` for a file that vanished,
-/// is not regular, or speaks no language; an unstatable or unmeasurable
-/// file is an `Err`.
-fn candidate(root: &Path, rel: &str) -> Result<Option<Candidate>, Error> {
-    let meta = match fs::symlink_metadata(root.join(rel)) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(Error::Io {
-                path: rel.to_owned(),
-                source,
-            });
-        }
-    };
-    if !meta.is_file() {
-        return Ok(None);
+/// Stats, reads, hashes, validates and chunks git-tracked `entries` in
+/// parallel, returning outcomes in `entries`'s sorted path order.
+fn scan_tracked(
+    ctx: ScanCtx<'_>,
+    entries: Vec<(String, Language)>,
+    skipped: Vec<Skipped>,
+) -> Result<Scanned, Error> {
+    if entries.is_empty() {
+        return Ok(Scanned {
+            outcomes: Vec::new(),
+            skipped,
+        });
     }
-    let Some(language) = Language::of_path(Path::new(rel)) else {
-        return Ok(None);
-    };
-    let mtime_ns = mtime_ns(&meta).ok_or_else(|| Error::Mtime {
-        path: rel.to_owned(),
-        secs: meta.mtime(),
-    })?;
-    Ok(Some(Candidate {
-        rel: rel.to_owned(),
-        language,
-        size: meta.len(),
-        mtime_ns,
-        inode: meta.ino(),
-    }))
+    let workers = available_parallelism().min(entries.len());
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let per_worker: Vec<Vec<(usize, Result<Outcome, Error>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut chunkers = Chunkers::default();
+                    let mut full_path = PathBuf::with_capacity(ctx.root.as_os_str().len() + 128);
+                    let mut out = Vec::new();
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= entries.len() {
+                            break;
+                        }
+                        let (rel, language) = &entries[idx];
+                        full_path.clear();
+                        full_path.push(ctx.root);
+                        full_path.push(rel);
+                        let res = match fs::symlink_metadata(&full_path) {
+                            Ok(meta) if meta.is_file() => Fingerprint::from_meta(rel, &meta)
+                                .and_then(|fp| {
+                                    ctx.process_file(&full_path, rel, *language, fp, &mut chunkers)
+                                }),
+                            Ok(_) => Ok(Outcome::NotAFile),
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Outcome::NotAFile),
+                            Err(source) => Err(Error::Io {
+                                path: rel.clone(),
+                                source,
+                            }),
+                        };
+                        if res.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                            out.push((idx, res));
+                            break;
+                        }
+                        out.push((idx, res));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("scan worker"))
+            .collect()
+    });
+    let mut slots: Vec<Option<Result<Outcome, Error>>> = (0..entries.len()).map(|_| None).collect();
+    for done in per_worker {
+        for (idx, res) in done {
+            slots[idx] = Some(res);
+        }
+    }
+    if failed.load(Ordering::Relaxed) {
+        for slot in slots {
+            if let Some(Err(err)) = slot {
+                return Err(err);
+            }
+        }
+        unreachable!("failed flag is set only when an Err was pushed");
+    }
+    let outcomes = entries
+        .into_iter()
+        .zip(slots)
+        .map(|((rel, _), slot)| {
+            (
+                rel,
+                slot.expect("every entry ran").expect("checked no errors"),
+            )
+        })
+        .collect();
+    Ok(Scanned { outcomes, skipped })
 }
 
-/// Walks every supported file under `root`: it is not inside a git
-/// worktree, so no ignore rules apply — a collection's documents must not
+#[derive(Default)]
+struct WalkShared {
+    outcomes: Vec<(String, Outcome)>,
+    skipped: Vec<Skipped>,
+    error: Option<Error>,
+}
+
+struct WalkVisitorBuilder<'s> {
+    ctx: ScanCtx<'s>,
+    failed: &'s AtomicBool,
+    shared: &'s Mutex<WalkShared>,
+}
+
+impl<'s> ParallelVisitorBuilder<'s> for WalkVisitorBuilder<'s> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        Box::new(WalkVisitor {
+            ctx: self.ctx,
+            failed: self.failed,
+            shared: self.shared,
+            chunkers: Chunkers::default(),
+            outcomes: Vec::new(),
+            skipped: Vec::new(),
+            error: None,
+        })
+    }
+}
+
+struct WalkVisitor<'s> {
+    ctx: ScanCtx<'s>,
+    failed: &'s AtomicBool,
+    shared: &'s Mutex<WalkShared>,
+    chunkers: Chunkers,
+    outcomes: Vec<(String, Outcome)>,
+    skipped: Vec<Skipped>,
+    error: Option<Error>,
+}
+
+impl WalkVisitor<'_> {
+    fn fail(&mut self, err: Error) -> WalkState {
+        self.error = Some(err);
+        self.failed.store(true, Ordering::Relaxed);
+        WalkState::Quit
+    }
+}
+
+impl ParallelVisitor for WalkVisitor<'_> {
+    fn visit(&mut self, entry: Result<ignore::DirEntry, ignore::Error>) -> WalkState {
+        if self.failed.load(Ordering::Relaxed) {
+            return WalkState::Quit;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if is_vanished(&e) => return WalkState::Continue,
+            Err(e) => return self.fail(e.into()),
+        };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            return WalkState::Continue;
+        }
+        let Some(language) = Language::of_path(entry.path()) else {
+            return WalkState::Continue;
+        };
+        let rel = entry
+            .path()
+            .strip_prefix(self.ctx.root)
+            .expect("the walker yields paths under its root");
+        let Some(rel_utf8) = rel_string(rel) else {
+            tracing::warn!(path = ?rel, "skipping a path that is not valid UTF-8");
+            self.skipped.push(Skipped {
+                path: rel.to_string_lossy().into_owned(),
+                reason: SkipReason::NotUtf8Path,
+            });
+            return WalkState::Continue;
+        };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) if is_vanished(&e) => return WalkState::Continue,
+            Err(e) => return self.fail(e.into()),
+        };
+        let fp = match Fingerprint::from_meta(&rel_utf8, &meta) {
+            Ok(fp) => fp,
+            Err(err) => return self.fail(err),
+        };
+        match self
+            .ctx
+            .process_file(entry.path(), &rel_utf8, language, fp, &mut self.chunkers)
+        {
+            Ok(outcome) => {
+                self.outcomes.push((rel_utf8, outcome));
+                WalkState::Continue
+            }
+            Err(err) => self.fail(err),
+        }
+    }
+}
+
+impl Drop for WalkVisitor<'_> {
+    fn drop(&mut self) {
+        let mut shared = self.shared.lock().expect("walk mutex not poisoned");
+        if let Some(err) = self.error.take() {
+            shared.error.get_or_insert(err);
+        }
+        shared.outcomes.append(&mut self.outcomes);
+        shared.skipped.append(&mut self.skipped);
+    }
+}
+
+/// Walks every supported file under `root` in parallel, streaming stat, read,
+/// hash, validation and chunking on the walker's workers: it is not inside a
+/// git worktree, so no ignore rules apply — a collection's documents must not
 /// be hidden by a rule a parent directory carries. Reserved directories are
 /// skipped, dot-files are source too and symlinks are not followed.
-fn walk_once(root: &Path) -> Result<Walked, Error> {
-    let mut builder = WalkBuilder::new(root);
+fn scan_walk(ctx: ScanCtx<'_>) -> Result<Scanned, Error> {
+    let mut builder = WalkBuilder::new(ctx.root);
     builder
         .standard_filters(false)
         .hidden(false)
         .require_git(false)
         .follow_links(false)
+        .threads(available_parallelism())
         .filter_entry(|entry| {
             !(entry.depth() > 0
                 && entry.file_type().is_some_and(|t| t.is_dir())
                 && RESERVED_DIRS.iter().any(|d| entry.file_name() == *d))
         });
-    let mut candidates = Vec::new();
-    let mut skipped = Vec::new();
-    for entry in builder.build() {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) if is_vanished(&e) => continue,
-            Err(e) => return Err(e.into()),
-        };
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        let Some(language) = Language::of_path(entry.path()) else {
-            continue;
-        };
-        let rel = entry
-            .path()
-            .strip_prefix(root)
-            .expect("the walker yields paths under its root");
-        let Some(rel_utf8) = rel_string(rel) else {
-            tracing::warn!(path = ?rel, "skipping a path that is not valid UTF-8");
-            skipped.push(Skipped {
-                path: rel.to_string_lossy().into_owned(),
-                reason: SkipReason::NotUtf8Path,
-            });
-            continue;
-        };
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(e) if is_vanished(&e) => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let mtime_ns = mtime_ns(&meta).ok_or_else(|| Error::Mtime {
-            path: rel_utf8.clone(),
-            secs: meta.mtime(),
-        })?;
-        candidates.push(Candidate {
-            rel: rel_utf8,
-            language,
-            size: meta.len(),
-            mtime_ns,
-            inode: meta.ino(),
-        });
+    let failed = AtomicBool::new(false);
+    let shared = Mutex::new(WalkShared::default());
+    let mut visitor_builder = WalkVisitorBuilder {
+        ctx,
+        failed: &failed,
+        shared: &shared,
+    };
+    builder.build_parallel().visit(&mut visitor_builder);
+    let mut shared = shared.into_inner().expect("walk mutex not poisoned");
+    if let Some(err) = shared.error {
+        return Err(err);
     }
-    candidates.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
-    Ok(Walked {
-        candidates,
-        skipped,
+    shared.outcomes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    shared.skipped.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(Scanned {
+        outcomes: shared.outcomes,
+        skipped: shared.skipped,
     })
 }
 
@@ -872,5 +1136,35 @@ mod tests {
             rel_string(Path::new(OsStr::from_bytes(b"a/b\xff.rs"))),
             None
         );
+    }
+
+    #[test]
+    fn read_chunks_parallel_preserves_sorted_path_and_chunk_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chunks = Vec::new();
+        for idx in (0..16).rev() {
+            let name = format!("f{idx:02}.rs");
+            let a = format!("fn a{idx}() {{}}");
+            let b = format!("fn b{idx}() {{}}");
+            let content = format!("{a}\n{b}\n");
+            fs::write(dir.path().join(&name), &content).unwrap();
+            chunks.push(stored(&name, "t1", &a, 0..a.len() as u64));
+            let b_start = (a.len() + 1) as u64;
+            chunks.push(stored(&name, "t2", &b, b_start..b_start + b.len() as u64));
+        }
+        // Interleave a missing file and a non-UTF-8 file alongside the valid files.
+        fs::write(dir.path().join("z_bad.rs"), b"fn x() {}\xff\n").unwrap();
+        chunks.push(stored("m_missing.rs", "t", "fn m() {}", 0..9));
+        chunks.push(stored("z_bad.rs", "t", "fn x() {}", 0..9));
+
+        let out = read_chunks(dir.path(), chunks).unwrap();
+        assert_eq!(out.len(), 32);
+        for idx in 0..16 {
+            let name = format!("f{idx:02}.rs");
+            assert_eq!(out[idx * 2].path, name);
+            assert_eq!(out[idx * 2].text, format!("fn a{idx}() {{}}"));
+            assert_eq!(out[idx * 2 + 1].path, name);
+            assert_eq!(out[idx * 2 + 1].text, format!("fn b{idx}() {{}}"));
+        }
     }
 }

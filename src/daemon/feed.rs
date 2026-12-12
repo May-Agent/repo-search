@@ -190,7 +190,7 @@ pub fn spawn<T: Tokens>(config: FeederConfig<T>) -> mpsc::Sender<FeedMsg> {
 /// Counts each pending chunk's document tokens on a scoped worker pool
 /// sized by [`std::thread::available_parallelism`], off the executor.
 async fn count_pending<T: Tokens>(
-    pending: Vec<PendingChunk>,
+    mut pending: Vec<PendingChunk>,
     counter: Arc<T::Counter>,
 ) -> Result<Vec<PendingItem>, String> {
     if pending.is_empty() {
@@ -202,32 +202,124 @@ async fn count_pending<T: Tokens>(
         .min(pending.len());
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
-        let size = pending.len().div_ceil(threads);
+        let count_batch = |batch: Vec<PendingChunk>, counter: &T::Counter| {
+            batch
+                .into_iter()
+                .map(|chunk| PendingItem {
+                    tokens: u32::try_from(counter.document_tokens(&chunk.title, &chunk.text))
+                        .expect("a chunk is capped at 512 tokens"),
+                    chunk,
+                })
+                .collect::<Vec<PendingItem>>()
+        };
+        if threads == 1 {
+            let _ = tx.send(count_batch(pending, &counter));
+            return;
+        }
+        let total = pending.len();
+        let base = total / threads;
+        let extra = total % threads;
+        let mut batches = Vec::with_capacity(threads);
+        for i in (0..threads).rev() {
+            let len = base + usize::from(i < extra);
+            let cut = pending.len() - len;
+            batches.push(pending.split_off(cut));
+        }
+        batches.reverse();
         std::thread::scope(|s| {
-            let handles: Vec<_> = pending
-                .chunks(size)
-                .map(|slice| {
+            let handles: Vec<_> = batches
+                .into_iter()
+                .map(|batch| {
                     let counter = &counter;
-                    s.spawn(move || {
-                        slice
-                            .iter()
-                            .map(|chunk| PendingItem {
-                                tokens: u32::try_from(
-                                    counter.document_tokens(&chunk.title, &chunk.text),
-                                )
-                                .expect("a chunk is capped at 512 tokens"),
-                                chunk: chunk.clone(),
-                            })
-                            .collect::<Vec<PendingItem>>()
-                    })
+                    s.spawn(move || count_batch(batch, counter))
                 })
                 .collect();
-            let items: Vec<PendingItem> = handles
-                .into_iter()
-                .flat_map(|handle| handle.join().expect("counting thread"))
-                .collect();
+            let mut items = Vec::with_capacity(total);
+            for handle in handles {
+                items.extend(handle.join().expect("counting thread"));
+            }
             let _ = tx.send(items);
         });
     });
     Ok(rx.await.expect("the counting pool answers"))
+}
+
+#[cfg(test)]
+mod tests {
+    use repo_search_core::model::{Fetch, QueryTask};
+    use repo_search_core::store::ContentHash;
+
+    use super::*;
+    use crate::daemon::scheduler::QueryInput;
+
+    struct LenCounter;
+
+    impl TokenCounter for LenCounter {
+        fn count(&self, text: &str) -> usize {
+            text.len()
+        }
+
+        fn fits(&self, title: &str, text: &[&str], max: usize) -> bool {
+            title.len() + text.iter().map(|s| s.len()).sum::<usize>() <= max
+        }
+
+        fn fit_end(&self, _: &str, _: &[&str], _: usize) -> Option<usize> {
+            None
+        }
+
+        fn document_tokens(&self, title: &str, text: &str) -> usize {
+            title.len() + text.len()
+        }
+    }
+
+    impl QueryInput for LenCounter {
+        fn input(&self, task: QueryTask, query: &str) -> String {
+            task.prompt(query)
+        }
+    }
+
+    struct StubTokens;
+
+    impl Tokens for StubTokens {
+        type Counter = LenCounter;
+
+        async fn load(
+            &self,
+            _: &tokio::sync::watch::Sender<Fetch>,
+        ) -> Result<Self::Counter, String> {
+            Ok(LenCounter)
+        }
+    }
+
+    fn make_chunk(i: usize) -> PendingChunk {
+        let title = format!("src/f{i:03}.rs › fn f{i}");
+        let text = format!("fn f{i}() {{ {} }}", "x".repeat(i % 17));
+        PendingChunk {
+            path: format!("src/f{i:03}.rs"),
+            content_hash: ContentHash::of_chunk(&title, &text),
+            title,
+            text,
+            lines: (i as u32 + 1)..=(i as u32 + 1),
+        }
+    }
+
+    #[tokio::test]
+    async fn count_pending_preserves_order_and_exact_token_counts() {
+        let counter = Arc::new(LenCounter);
+        for count in [0usize, 1, 7, 67] {
+            let input: Vec<PendingChunk> = (0..count).map(make_chunk).collect();
+            let expected: Vec<(String, u32)> = input
+                .iter()
+                .map(|c| (c.title.clone(), (c.title.len() + c.text.len()) as u32))
+                .collect();
+            let got = count_pending::<StubTokens>(input, counter.clone())
+                .await
+                .unwrap();
+            let actual: Vec<(String, u32)> = got
+                .into_iter()
+                .map(|item| (item.chunk.title, item.tokens))
+                .collect();
+            assert_eq!(actual, expected, "count {count}");
+        }
+    }
 }

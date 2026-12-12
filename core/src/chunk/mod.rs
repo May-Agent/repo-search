@@ -354,12 +354,18 @@ impl<G: Grammar> FileChunker for Chunker<G> {
         let mut docs = Vec::new();
         let mut cursor = tree.root_node().walk();
         for node in tree.root_node().children(&mut cursor) {
-            let text = &src[node.byte_range()];
-            if self.grammar.is_leading(node) && self.grammar.is_inner_doc(text) {
-                docs.push(self.grammar.inner_doc_text(text));
+            if self.grammar.is_leading(node) {
+                let text = &src[node.byte_range()];
+                if self.grammar.is_inner_doc(text) {
+                    docs.push(self.grammar.inner_doc_text(text));
+                }
             }
         }
-        let note = first_sentence(&docs.join("\n"));
+        let note = match docs.as_slice() {
+            [] => None,
+            [one] => first_sentence(one),
+            many => first_sentence(&many.join("\n")),
+        };
         let mut walker = Walker {
             grammar: &self.grammar,
             src,
@@ -421,26 +427,38 @@ impl<G: Grammar> Walker<'_, G> {
                 continue;
             }
             if self.grammar.is_skipped(node) || !node.is_named() {
-                self.flush_docs(&pending, ctx);
-                pending.clear();
+                if !pending.is_empty() {
+                    self.flush_docs(&pending, ctx);
+                    pending.clear();
+                }
+                continue;
+            }
+            if pending.is_empty() {
+                self.item(node, node.start_byte(), node.start_position().row, ctx);
                 continue;
             }
             // Inner docs inside the pending run are emitted first; the
             // remaining trivia stays attached to the item.
-            let mut inner = Vec::new();
-            let mut rest = Vec::new();
+            let mut first_doc = None;
+            let mut end_doc = 0;
+            let mut first_trivia = None;
             for p in pending.drain(..) {
                 if self.grammar.is_inner_doc(&self.src[p.byte_range()]) {
-                    inner.push(p);
+                    first_doc.get_or_insert(p);
+                    end_doc = p.end_byte();
                 } else {
-                    rest.push(p);
+                    first_trivia.get_or_insert(p);
                 }
             }
-            self.flush_docs(&inner, ctx);
-            let first = rest.first().unwrap_or(&node);
+            if let Some(first_doc) = first_doc {
+                self.emit_docs(first_doc, end_doc, ctx);
+            }
+            let first = first_trivia.unwrap_or(node);
             self.item(node, first.start_byte(), first.start_position().row, ctx);
         }
-        self.flush_docs(&pending, ctx);
+        if !pending.is_empty() {
+            self.flush_docs(&pending, ctx);
+        }
     }
 
     /// Emits any inner docs in `pending` as one `module docs` chunk spanning
@@ -455,21 +473,26 @@ impl<G: Grammar> Walker<'_, G> {
             }
         }
         if let Some(first) = first {
-            self.out.emit(
-                Span {
-                    bytes: first.start_byte()..end,
-                    row: first.start_position().row,
-                },
-                ctx,
-                "module docs",
-                ChunkKind::ModuleDocs,
-                Item {
-                    kind: MemberKind::Node(NodeKind::of(first)),
-                    symbol: ctx_symbol(ctx),
-                    signature: None,
-                },
-            );
+            self.emit_docs(first, end, ctx);
         }
+    }
+
+    /// Emits one `module docs` chunk spanning `first`'s start to `end`.
+    fn emit_docs(&mut self, first: Node, end: usize, ctx: &[CtxFrame]) {
+        self.out.emit(
+            Span {
+                bytes: first.start_byte()..end,
+                row: first.start_position().row,
+            },
+            ctx,
+            "module docs",
+            ChunkKind::ModuleDocs,
+            Item {
+                kind: MemberKind::Node(NodeKind::of(first)),
+                symbol: ctx_symbol(ctx),
+                signature: None,
+            },
+        );
     }
 
     /// Emits `node` (with `start` possibly earlier, at its leading trivia),

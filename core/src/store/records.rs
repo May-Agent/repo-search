@@ -198,7 +198,7 @@ pub fn fts_body(text: &str) -> String {
     let mut body = String::with_capacity(text.len() + 32);
     body.push_str(text);
     body.push('\n');
-    body.push_str(&split_identifiers(text));
+    push_split_identifiers(text, &mut body);
     body
 }
 
@@ -209,8 +209,15 @@ pub fn fts_body(text: &str) -> String {
 /// Implemented over bytes; the rule is ASCII-only.
 #[must_use]
 pub fn split_identifiers(text: &str) -> String {
+    let mut out = String::new();
+    push_split_identifiers(text, &mut out);
+    out
+}
+
+/// Appends [`split_identifiers`]'s output for `text` directly to `out`.
+fn push_split_identifiers(text: &str, out: &mut String) {
     let bytes = text.as_bytes();
-    let mut out: Vec<u8> = Vec::new();
+    let mut wrote = false;
     let mut i = 0;
     while i < bytes.len() {
         if !bytes[i].is_ascii_alphabetic() {
@@ -225,21 +232,23 @@ pub fn split_identifiers(text: &str) -> String {
         if word.len() < 2 || !(1..word.len()).any(|j| is_boundary(word, j)) {
             continue;
         }
-        if !out.is_empty() {
-            out.push(b' ');
+        if wrote {
+            out.push(' ');
         }
+        wrote = true;
+        // Every byte in `word` is ASCII alphanumeric, so all offsets inside it
+        // are valid UTF-8 boundaries.
+        let word_str = &text[start..i];
         let mut piece = 0;
-        for (j, _) in word.iter().enumerate().skip(1) {
+        for j in 1..word.len() {
             if is_boundary(word, j) {
-                out.extend_from_slice(&word[piece..j]);
-                out.push(b' ');
+                out.push_str(&word_str[piece..j]);
+                out.push(' ');
                 piece = j;
             }
         }
-        out.extend_from_slice(&word[piece..]);
+        out.push_str(&word_str[piece..]);
     }
-    // Every byte pushed is an ASCII alphanumeric or a space.
-    String::from_utf8(out).expect("identifier bytes and separators are ASCII")
 }
 
 /// Whether a camel boundary sits between `word[j - 1]` and `word[j]`: a
