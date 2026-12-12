@@ -636,3 +636,36 @@ async fn wait_and_overtaken_are_reported_per_request() {
     );
     assert_eq!(answered.timing.overtaken, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_chip_gpu_drains_background_batches_and_reuses_warm_instance() {
+    let mut rig = rig(
+        ChipClass::Wide,
+        Duration::from_millis(20),
+        Duration::from_millis(5),
+    )
+    .await;
+    rig.backend.push_headroom(Ok(()));
+    // A full batch of stage-2 (u=7) items on a wide chip wakes the GPU.
+    let first_inputs: Vec<Vec<u32>> = (0..16u32).map(|i| ids(i, 500)).collect();
+    let (_, rx1) = submit(&mut rig, 7, first_inputs).await;
+    rx1.await.expect("first burst answered").expect("ok");
+    assert_eq!(rig.backend.gpu_opens(), 1, "the GPU opened for background");
+
+    // A second burst arriving immediately after the queue emptied reuses the
+    // parked GPU instance during the idle grace period without reopening.
+    let second_inputs: Vec<Vec<u32>> = (16..32u32).map(|i| ids(i, 500)).collect();
+    let (_, rx2) = submit(&mut rig, 3, second_inputs).await;
+    rx2.await.expect("second burst answered").expect("ok");
+    assert_eq!(
+        rig.backend.gpu_opens(),
+        1,
+        "the warm GPU stayed alive across bursts without reopening"
+    );
+    // Dropping headroom tears down the parked GPU immediately.
+    rig.backend
+        .push_headroom(Err(GpuBlocked::NotMains("Battery Power".to_owned())));
+    wait_for(&rig, "immediate GPU drop on headroom loss", |r| {
+        r.kind == Kind::Dropped
+    });
+}

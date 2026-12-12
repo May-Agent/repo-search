@@ -59,6 +59,26 @@ const URGENCY_BACKGROUND: u8 = 7;
 /// The `Priority` urgency queries and `Documents` jobs embed at.
 const URGENCY_INTERACTIVE: u8 = 0;
 
+/// Maximum number of same-class, same-bucket items packed into one indexing
+/// request when the server asks for a long-only window (`window.short == 0`,
+/// e.g. ONNX GPU servers). Cuts HTTP/1.1 connection and JSON overhead while
+/// keeping per-request abort cost bounded.
+const INDEX_BATCH_SIZE: usize = 16;
+
+/// Minimum long-only window size that enables multi-input indexing requests:
+/// tiny windows keep one input per request so individual slots turn over
+/// immediately.
+const INDEX_BATCH_MIN_WINDOW: u32 = 16;
+
+/// The smallest bucket of [`BUCKETS`] that holds `tokens`, or the largest.
+fn bucket_of(tokens: u32) -> usize {
+    BUCKETS
+        .iter()
+        .copied()
+        .find(|&bucket| tokens as usize <= bucket)
+        .unwrap_or(BUCKETS[BUCKETS.len() - 1])
+}
+
 /// A worktree the scheduler is tracking, as the registry numbered it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorktreeId(pub u64);
@@ -521,6 +541,8 @@ struct Flight {
     /// The flight's generation: an aborted and redispatched item leaves
     /// its old flight's completion stale.
     generation: u64,
+    /// Shared identifier for items dispatched in one multi-input request.
+    batch_id: u64,
     /// Aborts the request task; the server drops the request's queued
     /// item once its connection closes.
     task: AbortHandle,
@@ -631,6 +653,15 @@ struct Scheduler<E: Embeddings, Q: QueryInput> {
     /// The indexing requests in flight: at most `window.short` short-end
     /// and `window.long` long-end items.
     flights: HashMap<ItemId, Flight>,
+    /// In-flight items filling `window.short` slots.
+    short_in_flight: usize,
+    /// In-flight items filling `window.long` slots.
+    long_in_flight: usize,
+    /// Peer items for multi-input indexing requests, keyed by
+    /// `Flight::batch_id`. Single-input requests have no entry here.
+    batches: HashMap<u64, Vec<ItemId>>,
+    /// The next `Flight::batch_id`.
+    next_batch: u64,
     /// The flight generation counter: a redispatched item gets a new one.
     next_generation: u64,
     /// `Documents` jobs not yet answered.
@@ -699,6 +730,10 @@ pub fn spawn<E: Embeddings, Q: QueryInput>(config: SchedulerConfig<E, Q>) -> Sch
         next_item: 0,
         window,
         flights: HashMap::new(),
+        short_in_flight: 0,
+        long_in_flight: 0,
+        batches: HashMap::new(),
+        next_batch: 0,
         next_generation: 0,
         spots: HashMap::new(),
         next_spot: 0,
@@ -830,76 +865,185 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
             // Every strong sender is gone: shutdown is under way.
             return;
         };
+        let batch_long = self.window.short == 0 && self.window.long >= INDEX_BATCH_MIN_WINDOW;
         for end in [End::Short, End::Long] {
             let slots = match end {
                 End::Short => self.window.short,
                 End::Long => self.window.long,
             } as usize;
-            while self.flights.values().filter(|f| f.end == end).count() < slots {
-                let Some(item) = self.pop_queued(end) else {
-                    break;
+            while self.in_flight_count(end) < slots {
+                let remaining = slots - self.in_flight_count(end);
+                let limit = if end == End::Long && batch_long {
+                    remaining.min(INDEX_BATCH_SIZE)
+                } else {
+                    1
                 };
-                self.dispatch(item, end, &tx);
+                let batch = self.pop_batch(end, limit);
+                if batch.is_empty() {
+                    break;
+                }
+                self.dispatch_batch(batch, end, &tx);
             }
         }
+        debug_assert_eq!(
+            self.short_in_flight + self.long_in_flight,
+            self.flights.len(),
+            "in-flight slot counters match the flights map"
+        );
         debug_assert!(
             self.flights.len() <= (self.window.short + self.window.long) as usize,
             "the in-flight window overran its bound"
         );
     }
 
-    /// The next item for `end`: stage 1 first, else background — the
-    /// shortest item for `Short`, the longest for `Long`.
-    fn pop_queued(&mut self, end: End) -> Option<ItemId> {
-        for queue in [Queue::Stage1, Queue::Background] {
-            let map = self.queue_mut(queue);
-            let key = match end {
-                End::Short => map.first_key_value(),
-                End::Long => map.last_key_value(),
-            }
-            .map(|(&key, &())| key);
-            if let Some(key) = key {
-                map.remove(&key);
-                return Some(key.1);
-            }
+    fn in_flight_count(&self, end: End) -> usize {
+        match end {
+            End::Short => self.short_in_flight,
+            End::Long => self.long_in_flight,
         }
-        None
     }
 
-    /// Sends `item`'s chunk to the server in its own request at its
-    /// class's urgency and registers the flight.
-    fn dispatch(&mut self, item: ItemId, end: End, tx: &mpsc::Sender<SchedulerMsg>) {
-        self.set_queue(item, Queue::InFlight);
-        let generation = self.next_generation;
-        self.next_generation += 1;
-        let entry = &self.items[&item];
-        let input = DOCUMENT.format(&entry.chunk.title, &entry.chunk.text);
-        let urgency = Urgency::new(match entry.class {
+    fn in_flight_mut(&mut self, end: End) -> &mut usize {
+        match end {
+            End::Short => &mut self.short_in_flight,
+            End::Long => &mut self.long_in_flight,
+        }
+    }
+
+    /// Pops up to `limit` contiguous same-class, same-bucket items for `end`:
+    /// stage 1 first, else background — shortest first for `Short`, longest
+    /// first for `Long`.
+    fn pop_batch(&mut self, end: End, limit: usize) -> Vec<ItemId> {
+        let mut batch = Vec::with_capacity(limit);
+        for queue in [Queue::Stage1, Queue::Background] {
+            let mut bucket = None;
+            while batch.len() < limit {
+                let map = self.queue_mut(queue);
+                let key = match end {
+                    End::Short => map.first_key_value(),
+                    End::Long => map.last_key_value(),
+                }
+                .map(|(&key, &())| key);
+                let Some(key) = key else {
+                    break;
+                };
+                let item_bucket = bucket_of(key.0);
+                match bucket {
+                    None => bucket = Some(item_bucket),
+                    Some(b) if b == item_bucket => {}
+                    Some(_) => break,
+                }
+                map.remove(&key);
+                batch.push(key.1);
+            }
+            if !batch.is_empty() {
+                break;
+            }
+        }
+        batch
+    }
+
+    /// Sends `batch`'s chunks (same class, same bucket) to the server in one
+    /// request at their class's urgency and registers each item's flight.
+    fn dispatch_batch(&mut self, batch: Vec<ItemId>, end: End, tx: &mpsc::Sender<SchedulerMsg>) {
+        debug_assert!(!batch.is_empty(), "a batch has at least one item");
+        let batch_id = self.next_batch;
+        self.next_batch += 1;
+        let urgency = Urgency::new(match self.items[&batch[0]].class {
             IndexClass::Stage1 => URGENCY_STAGE1,
             IndexClass::Background => URGENCY_BACKGROUND,
         });
-        let hash = entry.chunk.content_hash;
-        let writer = self.writers[&entry.repo].clone();
+        let mut entries = Vec::with_capacity(batch.len());
+        for &item in &batch {
+            self.set_queue(item, Queue::InFlight);
+            let generation = self.next_generation;
+            self.next_generation += 1;
+            let entry = &self.items[&item];
+            let input = DOCUMENT.format(&entry.chunk.title, &entry.chunk.text);
+            let hash = entry.chunk.content_hash;
+            let writer = self.writers[&entry.repo].clone();
+            entries.push((item, generation, hash, input, writer));
+        }
         let embeddings = self.embeddings.clone();
         let tx = tx.clone();
-        let task = tokio::spawn(async move {
-            match embeddings.embed(vec![input], urgency).await {
-                Ok(answered) => {
-                    let vector = answered
-                        .vectors
-                        .into_iter()
-                        .next()
-                        .expect("one input embeds to one vector");
-                    let _ = writer.vector(hash, vector).await;
-                    let _ = tx.send(SchedulerMsg::IndexDone { item, generation }).await;
+        let task = if entries.len() == 1 {
+            let (item, generation, hash, input, writer) =
+                entries.into_iter().next().expect("checked len == 1");
+            tokio::spawn(async move {
+                match embeddings.embed(vec![input], urgency).await {
+                    Ok(answered) => {
+                        let vector = answered
+                            .vectors
+                            .into_iter()
+                            .next()
+                            .expect("one input embeds to one vector");
+                        let _ = writer.vector(hash, vector).await;
+                        let _ = tx.send(SchedulerMsg::IndexDone { item, generation }).await;
+                    }
+                    Err(error) => {
+                        if error.is_input_refusal() {
+                            error!(%error, %hash, "an indexing embed was refused; the chunk keeps no vector");
+                            let _ = tx
+                                .send(SchedulerMsg::IndexSkipped { item, generation })
+                                .await;
+                        } else {
+                            let _ = tx
+                                .send(SchedulerMsg::ServerFailed {
+                                    error: error.to_string(),
+                                })
+                                .await;
+                        }
+                    }
                 }
-                Err(error) => {
-                    if error.is_input_refusal() {
-                        error!(%error, %hash, "an indexing embed was refused; the chunk keeps no vector");
-                        let _ = tx
-                            .send(SchedulerMsg::IndexSkipped { item, generation })
-                            .await;
-                    } else {
+            })
+        } else {
+            tokio::spawn(async move {
+                let texts: Vec<String> = entries
+                    .iter()
+                    .map(|(_, _, _, input, _)| input.clone())
+                    .collect();
+                match embeddings.embed(texts, urgency).await {
+                    Ok(answered) => {
+                        for ((item, generation, hash, _, writer), vector) in
+                            entries.into_iter().zip(answered.vectors)
+                        {
+                            let _ = writer.vector(hash, vector).await;
+                            let _ = tx.send(SchedulerMsg::IndexDone { item, generation }).await;
+                        }
+                    }
+                    Err(error) if error.is_input_refusal() => {
+                        // One input in the batch exceeded the server's cap:
+                        // retry individually so its siblings still embed.
+                        for (item, generation, hash, input, writer) in entries {
+                            match embeddings.embed(vec![input], urgency).await {
+                                Ok(answered) => {
+                                    let vector = answered
+                                        .vectors
+                                        .into_iter()
+                                        .next()
+                                        .expect("one input embeds to one vector");
+                                    let _ = writer.vector(hash, vector).await;
+                                    let _ =
+                                        tx.send(SchedulerMsg::IndexDone { item, generation }).await;
+                                }
+                                Err(error) if error.is_input_refusal() => {
+                                    error!(%error, %hash, "an indexing embed was refused; the chunk keeps no vector");
+                                    let _ = tx
+                                        .send(SchedulerMsg::IndexSkipped { item, generation })
+                                        .await;
+                                }
+                                Err(error) => {
+                                    let _ = tx
+                                        .send(SchedulerMsg::ServerFailed {
+                                            error: error.to_string(),
+                                        })
+                                        .await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
                         let _ = tx
                             .send(SchedulerMsg::ServerFailed {
                                 error: error.to_string(),
@@ -907,16 +1051,63 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
                             .await;
                     }
                 }
+            })
+        };
+        let abort = task.abort_handle();
+        let base_gen = self.next_generation - batch.len() as u64;
+        for (offset, &item) in batch.iter().enumerate() {
+            self.flights.insert(
+                item,
+                Flight {
+                    end,
+                    generation: base_gen + offset as u64,
+                    batch_id,
+                    task: abort.clone(),
+                },
+            );
+        }
+        *self.in_flight_mut(end) += batch.len();
+        if batch.len() > 1 {
+            self.batches.insert(batch_id, batch);
+        }
+    }
+
+    /// Removes a completed or skipped flight for `item` without disturbing any
+    /// peer items from the same batched request.
+    fn complete_flight(&mut self, item: ItemId) {
+        let flight = self.flights.remove(&item).expect("an in-flight item flies");
+        *self.in_flight_mut(flight.end) -= 1;
+        if let Some(peers) = self.batches.get_mut(&flight.batch_id) {
+            peers.retain(|&peer| peer != item);
+            if peers.is_empty() {
+                self.batches.remove(&flight.batch_id);
             }
-        });
-        self.flights.insert(
-            item,
-            Flight {
-                end,
-                generation,
-                task: task.abort_handle(),
-            },
-        );
+        }
+    }
+
+    /// Aborts `item`'s flight task; any sibling items still flying on the same
+    /// batched request return to their queues so `fill` redispatches them.
+    fn abort_flight(&mut self, item: ItemId) {
+        let flight = self.flights.remove(&item).expect("an in-flight item flies");
+        *self.in_flight_mut(flight.end) -= 1;
+        flight.task.abort();
+        if let Some(peers) = self.batches.remove(&flight.batch_id) {
+            for peer in peers {
+                if peer == item {
+                    continue;
+                }
+                let Some(peer_flight) = self.flights.remove(&peer) else {
+                    continue;
+                };
+                *self.in_flight_mut(peer_flight.end) -= 1;
+                let (queue, tokens) = {
+                    let entry = &self.items[&peer];
+                    (queue_of(entry.class), entry.tokens)
+                };
+                self.queue_mut(queue).insert((tokens, peer), ());
+                self.set_queue(peer, queue);
+            }
+        }
     }
 
     /// A flight's request landed: the vector is with the writer. Stale
@@ -935,7 +1126,7 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
         if !current {
             return;
         }
-        self.flights.remove(&item);
+        self.complete_flight(item);
         self.item_done(item, true);
     }
 
@@ -954,7 +1145,7 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
         if !current {
             return;
         }
-        self.flights.remove(&item);
+        self.complete_flight(item);
         self.item_done(item, false);
     }
 
@@ -1227,8 +1418,7 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
         if entry.queue == Queue::InFlight {
             // Nobody wants the vector: closing the request cancels it on
             // the server, where most of the window still sits queued.
-            let flight = self.flights.remove(&item).expect("an in-flight item flies");
-            flight.task.abort();
+            self.abort_flight(item);
         }
         self.remove_item(item);
     }
@@ -1274,8 +1464,7 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
                 self.set_queue(item, Queue::Stage1);
             }
             (Queue::InFlight, IndexClass::Stage1) => {
-                let flight = self.flights.remove(&item).expect("an in-flight item flies");
-                flight.task.abort();
+                self.abort_flight(item);
                 self.stage1.insert((tokens, item), ());
                 self.set_queue(item, Queue::Stage1);
             }
@@ -1565,8 +1754,7 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
             }
             Queue::Held => {}
             Queue::InFlight => {
-                let flight = self.flights.remove(&item).expect("an in-flight item flies");
-                flight.task.abort();
+                self.abort_flight(item);
                 if self.items[&item].worktrees.is_empty() {
                     // Kept only for its flight: no worktree wants it, so
                     // the job's vector is all it needs, and a released
@@ -1787,6 +1975,9 @@ impl<E: Embeddings, Q: QueryInput> Scheduler<E, Q> {
             let _ = spot.reply.send(Err(EmbedError::Model(error.clone())));
         }
         let flights: Vec<(ItemId, Flight)> = self.flights.drain().collect();
+        self.batches.clear();
+        self.short_in_flight = 0;
+        self.long_in_flight = 0;
         for (item, flight) in flights {
             flight.task.abort();
             let (queue, tokens) = {

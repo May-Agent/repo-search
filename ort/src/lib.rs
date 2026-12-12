@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use manifest::Manifest;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::session::builder::GraphOptimizationLevel;
+use ort::value::{Tensor, TensorRef};
 use repo_search_core::UnitVector;
 use repo_search_core::embed_api::LoadStage;
 use tokenizers::Tokenizer;
@@ -121,7 +122,7 @@ impl Encoder {
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
         let ids = self
             .tokenizer
-            .encode(text, true)
+            .encode_fast(text, true)
             .map_err(Error::Tokenizer)?
             .get_ids()
             .to_vec();
@@ -130,6 +131,31 @@ impl Encoder {
                 tokens: ids.len(),
                 max: self.max_len,
             });
+        }
+        Ok(ids)
+    }
+
+    /// Encodes a batch of inputs with special tokens, parallelizing across CPU
+    /// cores via `tokenizers`' rayon pool when the request carries multiple
+    /// inputs.
+    pub(crate) fn encode_batch(&self, texts: Vec<String>) -> Result<Vec<Vec<u32>>, Error> {
+        if texts.len() <= 1 {
+            return texts.iter().map(|text| self.encode(text)).collect();
+        }
+        let encodings = self
+            .tokenizer
+            .encode_batch_fast(texts, true)
+            .map_err(Error::Tokenizer)?;
+        let mut ids = Vec::with_capacity(encodings.len());
+        for encoding in encodings {
+            let tokens = encoding.get_ids();
+            if tokens.len() > self.max_len {
+                return Err(Error::TooLong {
+                    tokens: tokens.len(),
+                    max: self.max_len,
+                });
+            }
+            ids.push(tokens.to_vec());
         }
         Ok(ids)
     }
@@ -153,8 +179,8 @@ fn ep_chains() -> Result<Vec<Vec<String>>, Error> {
             return Ok(vec![
                 vec!["qnn".to_owned()],
                 vec!["openvino-npu".to_owned()],
-                vec!["directml".to_owned()],
                 vec!["cuda".to_owned()],
+                vec!["directml".to_owned()],
                 vec!["cpu".to_owned()],
             ]);
         }
@@ -199,6 +225,11 @@ const MIN_DOUBLING_GAIN: f64 = 0.1;
 
 /// Timed runs per batch size in the saturation probe; their median counts.
 const PROBE_RUNS: usize = 3;
+
+/// Upper cap on the saturation probe's batch size: keeps per-run latency and
+/// VRAM usage bounded on large GPUs so a query never stalls behind a giant
+/// batch and the probe never OOMs.
+const MAX_SATURATING_BATCH: usize = 64;
 
 /// The padded sequence length of a batch whose longest input has `longest`
 /// tokens and whose bucket is `bucket`.
@@ -251,6 +282,17 @@ fn device_cap() -> Result<Option<usize>, Error> {
     }
 }
 
+/// Directory for TensorRT engine and timing caches: beside the model files
+/// when writable, falling back to the system temp directory.
+fn trt_cache_dir(dir: &Path) -> Option<PathBuf> {
+    let beside = dir.join("trt-cache");
+    if std::fs::create_dir_all(&beside).is_ok() {
+        return Some(beside);
+    }
+    let temp = std::env::temp_dir().join("repo-search-trt-cache");
+    std::fs::create_dir_all(&temp).ok().map(|()| temp)
+}
+
 /// Commits a session over `model`, registering `chain`'s providers in
 /// order — ONNX Runtime runs on the first provider that accepts each
 /// node, so an NPU-capable name placed first prefers the NPU. Providers
@@ -261,19 +303,55 @@ fn commit_session(
     environment: &ort::environment::Environment,
     chain: &[String],
     device: usize,
-    model: PathBuf,
+    dir: &Path,
+    manifest: &Manifest,
+    narrow: bool,
 ) -> Result<Session, Error> {
     let id = i32::try_from(device).expect("device index fits a device id");
     let mut providers: Vec<ort::ep::ExecutionProviderDispatch> = Vec::with_capacity(chain.len());
     for name in chain {
         let provider = match name.as_str() {
-            "cpu" => ort::ep::CPU::default().build(),
+            "cpu" => ort::ep::CPU::default().with_arena_allocator(true).build(),
             "openvino" => ort::ep::OpenVINO::default().build(),
             "openvino-npu" => ort::ep::OpenVINO::default().with_device_type("NPU").build(),
             "qnn" => ort::ep::QNN::default().build(),
-            "directml" => ort::ep::DirectML::default().build(),
-            "cuda" => ort::ep::CUDA::default().with_device_id(id).build(),
-            "tensorrt" => ort::ep::TensorRT::default().with_device_id(id).build(),
+            "directml" => ort::ep::DirectML::default()
+                .with_performance_preference(
+                    ort::ep::directml::PerformancePreference::HighPerformance,
+                )
+                .build(),
+            "cuda" => ort::ep::CUDA::default()
+                .with_device_id(id)
+                .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
+                .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
+                .build(),
+            "tensorrt" => {
+                let max_len = *manifest.buckets.last().expect("manifest requires buckets");
+                let opt_len = (max_len / 2).max(1);
+                let min_len = WIDTH_ALIGN.min(opt_len);
+                let mut trt = ort::ep::TensorRT::default()
+                    .with_device_id(id)
+                    .with_fp16(true)
+                    .with_layer_norm_fp32_fallback(true)
+                    .with_profile_min_shapes(format!(
+                        "input_ids:1x{min_len},attention_mask:1x{min_len}"
+                    ))
+                    .with_profile_opt_shapes(format!(
+                        "input_ids:16x{opt_len},attention_mask:16x{opt_len}"
+                    ))
+                    .with_profile_max_shapes(format!(
+                        "input_ids:{MAX_SATURATING_BATCH}x{max_len},attention_mask:{MAX_SATURATING_BATCH}x{max_len}"
+                    ));
+                if let Some(cache_dir) = trt_cache_dir(dir) {
+                    let cache = cache_dir.display().to_string();
+                    trt = trt
+                        .with_engine_cache(true)
+                        .with_engine_cache_path(cache.as_str())
+                        .with_timing_cache(true)
+                        .with_timing_cache_path(cache.as_str());
+                }
+                trt.build()
+            }
             "nvrtx" => ort::ep::NVRTX::default()
                 .with_device_id(device as u32)
                 .build(),
@@ -284,9 +362,16 @@ fn commit_session(
         providers.push(provider.error_on_failure());
     }
     Ok(Session::builder(environment)?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(ort::Error::from)?
+        // Memory pattern planning caches fixed allocation offsets per shape;
+        // disabling it for dynamic-width narrow batches avoids re-planning on
+        // every length change.
+        .with_memory_pattern(!narrow)
+        .map_err(ort::Error::from)?
         .with_execution_providers(providers)
         .map_err(ort::Error::from)?
-        .commit_from_file(model)?)
+        .commit_from_file(dir.join(&manifest.model))?)
 }
 
 /// An EmbeddingGemma ONNX session: one `input_ids`/`attention_mask` pair
@@ -295,8 +380,13 @@ fn commit_session(
 pub struct OrtEmbedder {
     session: Session,
     /// Every input of the session beyond `input_ids`/`attention_mask`,
-    /// with the shape it is fed: a zero-length token dimension.
-    extras: Vec<(String, Vec<i64>)>,
+    /// pre-built once with a zero-length token dimension and borrowed on
+    /// every run.
+    extras: Vec<(String, Tensor<f32>)>,
+    /// Reusable `input_ids` packing buffer borrowed across runs.
+    input_ids_buf: Vec<i64>,
+    /// Reusable `attention_mask` packing buffer borrowed across runs.
+    mask_buf: Vec<i64>,
     encoder: Encoder,
     pad: i64,
     buckets: Box<[usize]>,
@@ -420,7 +510,8 @@ impl OrtEmbedder {
         pad: i64,
         stage: &watch::Sender<LoadStage>,
     ) -> Result<Self, Error> {
-        let session = commit_session(environment, chain, device, dir.join(&manifest.model))?;
+        let narrow = takes_any_width(chain);
+        let session = commit_session(environment, chain, device, dir, manifest, narrow)?;
         let mut seen = session
             .inputs()
             .iter()
@@ -450,16 +541,21 @@ impl OrtEmbedder {
                 }
                 _ => return Err(Error::ExtraInput(input.name().to_owned())),
             };
-            extras.push((input.name().to_owned(), vec![0, width]));
+            extras.push((
+                input.name().to_owned(),
+                Tensor::<f32>::from_array(([0i64, width], Vec::new()))?,
+            ));
         }
         let _ = stage.send(LoadStage::WarmUp);
         let mut embedder = Self {
             session,
             extras,
+            input_ids_buf: Vec::new(),
+            mask_buf: Vec::new(),
             encoder,
             pad,
             buckets: manifest.buckets.clone().into_boxed_slice(),
-            narrow: takes_any_width(chain),
+            narrow,
             dim: manifest.embedding_dim,
             model_id: manifest.model_id.clone(),
             run_tokens: 0,
@@ -477,20 +573,31 @@ impl OrtEmbedder {
     }
 
     /// The smallest batch of `ids` past which doubling the batch raises
-    /// throughput by less than [`MIN_DOUBLING_GAIN`]. Saturation depends
-    /// on the device, the provider and the graph, so it is measured here
-    /// rather than known beforehand.
+    /// throughput by less than [`MIN_DOUBLING_GAIN`], capped at
+    /// [`MAX_SATURATING_BATCH`]. Saturation depends on the device, the
+    /// provider and the graph, so it is measured here rather than known
+    /// beforehand. A probe failure past batch 1 (e.g. VRAM limit) stops the
+    /// search and keeps the largest batch that succeeded instead of falling
+    /// back to CPU.
     fn saturating_batch(&mut self, ids: &[u32]) -> Result<usize, Error> {
         let mut batch = 1;
         let mut rate = self.throughput(batch, ids)?;
-        loop {
-            let doubled = self.throughput(batch * 2, ids)?;
+        while batch < MAX_SATURATING_BATCH {
+            let next = (batch * 2).min(MAX_SATURATING_BATCH);
+            let doubled = match self.throughput(next, ids) {
+                Ok(rate) => rate,
+                Err(error) => {
+                    tracing::debug!(batch = next, %error, "saturation probe stopped at device limit");
+                    return Ok(batch);
+                }
+            };
             if doubled < rate * (1.0 + MIN_DOUBLING_GAIN) {
                 return Ok(batch);
             }
-            batch *= 2;
+            batch = next;
             rate = doubled;
         }
+        Ok(batch)
     }
 
     /// Inputs per second over `batch` copies of `ids`: the median of
@@ -589,30 +696,32 @@ impl OrtEmbedder {
         }
         let longest = ids.iter().map(Vec::len).max().expect("ids is nonempty");
         let width = batch_width(self.narrow, longest, bucket);
-        let mut input_ids = Vec::with_capacity(ids.len() * width);
-        let mut mask = Vec::with_capacity(ids.len() * width);
+        let total = ids.len() * width;
+        self.input_ids_buf.clear();
+        self.input_ids_buf.reserve(total);
+        self.mask_buf.clear();
+        self.mask_buf.reserve(total);
         for ids in ids {
-            input_ids.extend(ids.iter().map(|&id| id as i64));
-            input_ids.extend(std::iter::repeat_n(self.pad, width - ids.len()));
-            mask.extend(std::iter::repeat_n(1i64, ids.len()));
-            mask.extend(std::iter::repeat_n(0i64, width - ids.len()));
+            self.input_ids_buf.extend(ids.iter().map(|&id| id as i64));
+            self.input_ids_buf
+                .extend(std::iter::repeat_n(self.pad, width - ids.len()));
+            self.mask_buf.extend(std::iter::repeat_n(1i64, ids.len()));
+            self.mask_buf
+                .extend(std::iter::repeat_n(0i64, width - ids.len()));
         }
-        let shape = vec![ids.len() as i64, width as i64];
-        let mut inputs: Vec<(String, ort::session::SessionInputValue)> = vec![
-            (
-                "input_ids".to_owned(),
-                Tensor::from_array((shape.clone(), input_ids))?.into(),
-            ),
-            (
-                "attention_mask".to_owned(),
-                Tensor::from_array((shape, mask))?.into(),
-            ),
-        ];
-        for (name, shape) in &self.extras {
-            inputs.push((
-                name.clone(),
-                Tensor::<f32>::from_array((shape.clone(), Vec::new()))?.into(),
-            ));
+        let shape = [ids.len(), width];
+        let mut inputs: Vec<(&str, ort::session::SessionInputValue<'_>)> =
+            Vec::with_capacity(2 + self.extras.len());
+        inputs.push((
+            "input_ids",
+            TensorRef::from_array_view((shape, self.input_ids_buf.as_slice()))?.into(),
+        ));
+        inputs.push((
+            "attention_mask",
+            TensorRef::from_array_view((shape, self.mask_buf.as_slice()))?.into(),
+        ));
+        for (name, tensor) in &self.extras {
+            inputs.push((name.as_str(), tensor.into()));
         }
         let outputs = self.session.run(inputs)?;
         let embedding = &outputs["sentence_embedding"];

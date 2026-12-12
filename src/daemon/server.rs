@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use repo_search_core::UnitVector;
 use repo_search_core::embed_api::{
-    EmbeddingData, EmbeddingRequest, EncodingFormat, ErrorBody, Input, ModelsResponse,
-    ServerTiming, StatusBody, Urgency, decode_vector,
+    EmbeddingData, EncodingFormat, ErrorBody, ModelsResponse, ServerTiming, StatusBody, Urgency,
+    decode_vector,
 };
 
 /// The request's connect deadline; there is no total timeout, so a slow
@@ -113,6 +113,15 @@ impl RequestError for Error {
     }
 }
 
+/// Borrowed wire shape of [`repo_search_core::embed_api::EmbeddingRequest`]
+/// so `post` serializes directly without cloning `model_id` or `inputs`.
+#[derive(serde::Serialize)]
+struct BorrowedEmbeddingRequest<'a> {
+    model: &'a str,
+    input: &'a [String],
+    encoding_format: EncodingFormat,
+}
+
 /// A reqwest client of the embedding server, built for the daemon's
 /// request bursts: HTTP/1.1 only, no proxy, a pool that keeps a
 /// connection per in-flight request until it idles out, a connect
@@ -120,6 +129,8 @@ impl RequestError for Error {
 pub struct ServerClient {
     client: reqwest::Client,
     url: String,
+    /// Precomputed `{url}/v1/embeddings` endpoint for `POST /v1/embeddings`.
+    embeddings_url: String,
     token: Option<String>,
     /// The model every embedding request names: the id the daemon expects
     /// the server to list.
@@ -146,9 +157,11 @@ impl ServerClient {
             ),
             Endpoint::Tcp { addr, token } => (builder, format!("http://{addr}"), token.clone()),
         };
+        let embeddings_url = format!("{url}/v1/embeddings");
         Ok(Self {
             client: builder.build()?,
             url,
+            embeddings_url,
             token,
             model_id,
         })
@@ -159,14 +172,15 @@ impl ServerClient {
     async fn post(&self, inputs: &[String], urgency: Urgency) -> Result<Answered, Error> {
         let mut request = self
             .client
-            .post(format!("{}/v1/embeddings", self.url))
-            .header("priority", urgency.to_header())
-            .json(&EmbeddingRequest {
-                model: self.model_id.clone(),
-                input: Input::Many(inputs.to_vec()),
-                dimensions: None,
-                encoding_format: Some(EncodingFormat::Base64),
-                user: None,
+            .post(&self.embeddings_url)
+            .header(
+                "priority",
+                reqwest::header::HeaderValue::from_static(urgency.as_header()),
+            )
+            .json(&BorrowedEmbeddingRequest {
+                model: &self.model_id,
+                input: inputs,
+                encoding_format: EncodingFormat::Base64,
             });
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
