@@ -28,11 +28,11 @@ pub const ARCHIVE: Pin<'static, Archive> = Pin {
 #[cfg(not(target_os = "macos"))]
 #[rustfmt::skip]
 pub const ONNX_ARCHIVE: Pin<'static, Archive> = Pin {
-    url: "https://huggingface.co/lexoliu/repo-search-embeddinggemma2-onnx/resolve/2984e5b2329ad4d0b9580821095c440090c88faf/eg2-onnx-fp16-914f7f89-715a4677.tar.zst",
+    url: "https://huggingface.co/lexoliu/repo-search-embeddinggemma2-onnx/resolve/b1301378638bf3780c3434058d582dcd1f6f504f/eg2-onnx-fp16-914f7f89-481a0fd6.tar.zst",
     sha256: Sha256::from_hex(
-        "715a46779e5895affb7c71672778ff336d395c06c720db1b8c3f43b52c035a9c",
+        "481a0fd6aa32aa8c64bebf89cf611de6bdb2ec98923b52020851a630e7262fbe",
     ),
-    size: 444_377_768,
+    size: 446_193_202,
     kind: Archive,
 };
 
@@ -75,7 +75,7 @@ pub const MODEL_ID: &str = ARCHIVE_HEX.as_str();
 /// ML vectors never mix. The manifest a model directory ships declares
 /// this same id.
 #[cfg(not(target_os = "macos"))]
-pub const MODEL_ID: &str = "onnx-730f8bdb5a3f42b2a02d3a2d23852e70c82c184d4bebcfa236c383069e25628b";
+pub const MODEL_ID: &str = "onnx-16d62e5cd107e28deab3c27f1f85fe66c4c19aa3b059b8e759eabc391141f0a4";
 
 /// The model build's identity of [`ONNX_INT8_ARCHIVE`], which its manifest
 /// declares: the int8 graph is a different build from [`MODEL_ID`]'s, so

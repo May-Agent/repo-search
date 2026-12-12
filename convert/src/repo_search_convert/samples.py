@@ -46,7 +46,7 @@ def fixed_samples(tok, buckets) -> dict[int, list[dict]]:
 
     samples = {}
     for b in buckets:
-        lo = 1 if b <= 128 else b // 2
+        lo = 1 if b == buckets[0] else b // 2
         targets = [lo + (b - lo) * (j + 1) // SAMPLES_PER_BUCKET for j in range(SAMPLES_PER_BUCKET)]
         bucket_samples = []
         for j, n in enumerate(targets):

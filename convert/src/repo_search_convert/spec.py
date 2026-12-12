@@ -17,13 +17,9 @@ MIN_COSINE = 0.9995
 
 SAMPLES_PER_BUCKET = 4
 
-# The fp16 ONNX build the off-macOS archive is rewritten from.
-ONNX_SOURCE_REPO = "lexoliu/repo-search-embeddinggemma2-onnx"
-ONNX_SOURCE_REVISION = "d4e1b374f97451cf89262d03f4f8e387822511d4"
-ONNX_SOURCE_FILE = "eg2-onnx-fp16-914f7f89-ac32bf70.tar.zst"
-ONNX_SOURCE_SHA256 = "ac32bf7023a81cf0d58e5f487ecb8e46979898d966f606bc564c5dba8585b414"
-ONNX_SOURCE_MEMBERS = ("manifest.json", "model_fp16.onnx", "model_fp16.onnx_data", "tokenizer.json")
+# Bucket lengths declared in the off-macOS ONNX archive's manifest.
+ONNX_BUCKETS = (32, 64, 128, 256, 512)
 
-# The rewritten graph computes the source graph's values; only fp16
-# rounding order may differ.
+# The exported fp16 graph matches the fp32 PyTorch reference; only fp16
+# rounding may differ.
 ONNX_MIN_COSINE = 0.9999
