@@ -305,17 +305,17 @@ impl Urgency {
         }
     }
 
+    /// `u=N`, for the daemon's requests, as a static header value.
+    #[must_use]
+    pub const fn as_header(self) -> &'static str {
+        const HEADERS: [&str; 8] = ["u=0", "u=1", "u=2", "u=3", "u=4", "u=5", "u=6", "u=7"];
+        HEADERS[self.0 as usize]
+    }
+
     /// `u=N`, for the daemon's requests.
     #[must_use]
     pub fn to_header(self) -> String {
-        let mut dictionary = Dictionary::new();
-        dictionary.insert(
-            key_ref("u").to_owned(),
-            Item::new(integer(i64::from(self.0))).into(),
-        );
-        dictionary
-            .serialize()
-            .expect("a nonempty dictionary serializes")
+        self.as_header().to_owned()
     }
 }
 
@@ -416,11 +416,24 @@ pub enum VectorError {
 /// The `base64` wire form of `vector`: its f32s as little-endian bytes.
 #[must_use]
 pub fn encode_vector(vector: &[f32]) -> String {
-    let mut bytes = Vec::with_capacity(vector.len() * 4);
-    for f in vector {
-        bytes.extend_from_slice(&f.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` has no uninitialized padding bytes, `u8` has
+        // alignment 1, and on little-endian targets the in-memory layout
+        // matches the little-endian wire format.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(vector.as_ptr().cast::<u8>(), std::mem::size_of_val(vector))
+        };
+        base64::engine::general_purpose::STANDARD.encode(bytes)
     }
-    base64::engine::general_purpose::STANDARD.encode(bytes)
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = Vec::with_capacity(vector.len() * 4);
+        for f in vector {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
 }
 
 /// Decodes a `base64` vector.
@@ -590,10 +603,10 @@ mod tests {
             );
         }
         for urgency in 0..=7 {
-            assert_eq!(
-                Urgency::from_header(Some(&Urgency::new(urgency).to_header())),
-                Urgency::new(urgency)
-            );
+            let u = Urgency::new(urgency);
+            assert_eq!(u.as_header(), format!("u={urgency}"));
+            assert_eq!(Urgency::from_header(Some(u.as_header())), u);
+            assert_eq!(Urgency::from_header(Some(&u.to_header())), u);
         }
     }
 

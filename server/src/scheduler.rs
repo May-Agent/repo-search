@@ -30,6 +30,12 @@ const INBOX: usize = 64;
 /// The largest batch the GPU thread is handed.
 const GPU_BATCH: usize = 8;
 
+/// How long a warm GPU instance stays parked after its queue empties while
+/// headroom remains available, avoiding repeated multi-second Core ML GPU cold
+/// starts across closely spaced bursts. Headroom loss or shutdown drops it
+/// immediately.
+const GPU_IDLE_GRACE: Duration = Duration::from_secs(10);
+
 /// The indexing window this server wants. The ANE embeds one item at a
 /// time, so a few queued short items cover daemon stalls and
 /// forwarded-socket round trips; the GPU needs one running same-bucket
@@ -340,6 +346,10 @@ struct Scheduler<B: Backend> {
     /// the send.
     ane_exited: watch::Receiver<bool>,
     gpu: Gpu,
+    /// Parked GPU pull waiting out [`GPU_IDLE_GRACE`] after its queue emptied.
+    gpu_waiting: Option<oneshot::Sender<GpuJob>>,
+    /// When a parked GPU thread receives `Stop` if no work arrives first.
+    gpu_idle_deadline: Option<tokio::time::Instant>,
     /// Exit receivers of every GPU thread ever spawned; handed to the
     /// caller at exit so it can join them without blocking the executor.
     gpu_exited: Vec<oneshot::Receiver<()>>,
@@ -439,6 +449,8 @@ pub fn spawn<B: Backend>(
         ane_stopped: false,
         ane_exited,
         gpu: Gpu::Absent,
+        gpu_waiting: None,
+        gpu_idle_deadline: None,
         gpu_exited: Vec::new(),
         exit_tx: Some(exit_tx),
         gpu_blocked: false,
@@ -477,7 +489,15 @@ impl<B: Backend> Scheduler<B> {
                         "the headroom monitor was dropped while the scheduler runs"
                     );
                     self.gpu_blocked = false;
+                    if !self.headroom.borrow().is_ok() {
+                        self.stop_waiting_gpu();
+                    }
                     self.eval_gpu();
+                }
+                _ = async {
+                    tokio::time::sleep_until(self.gpu_idle_deadline.expect("guarded")).await;
+                }, if self.gpu_idle_deadline.is_some() => {
+                    self.stop_waiting_gpu();
                 }
                 gone = self.ane_exited.changed(), if !self.ane_stopped => {
                     self.ane_stopped = true;
@@ -530,6 +550,8 @@ impl<B: Backend> Scheduler<B> {
             }
             SchedulerMsg::GpuGone => {
                 self.gpu = Gpu::Absent;
+                self.gpu_waiting = None;
+                self.gpu_idle_deadline = None;
                 self.gpu_in_flight = 0;
                 self.push_gpu_state();
                 self.eval_gpu();
@@ -551,6 +573,7 @@ impl<B: Backend> Scheduler<B> {
             SchedulerMsg::EmbedderFailed { error } => self.on_fatal(error).await,
             SchedulerMsg::Stop => {
                 self.stopping = true;
+                self.stop_waiting_gpu();
                 for (_, request) in self.requests.drain() {
                     let _ = request.reply.send(Err(error_message(&self.fatal)));
                 }
@@ -570,12 +593,24 @@ impl<B: Backend> Scheduler<B> {
                 let _ = reply.send(AneJob::Stop);
                 self.ane_stopped = true;
             }
+            self.stop_waiting_gpu();
             return;
         }
         self.eval_gpu();
+        if self.gpu_waiting.is_some() && (!self.gpu_permitted() || self.gpu_has_work()) {
+            let reply = self.gpu_waiting.take().expect("checked above");
+            self.dispatch_gpu(reply);
+        }
         if self.ane_waiting.is_some() {
             let reply = self.ane_waiting.take().expect("checked above");
             self.dispatch_ane(reply);
+        }
+    }
+
+    fn stop_waiting_gpu(&mut self) {
+        self.gpu_idle_deadline = None;
+        if let Some(reply) = self.gpu_waiting.take() {
+            let _ = reply.send(GpuJob::Stop);
         }
     }
 
@@ -593,18 +628,32 @@ impl<B: Backend> Scheduler<B> {
         self.gpu_exited.push(exited);
     }
 
-    /// The GPU is wanted when its queue holds work, the host has headroom
-    /// and the server is not stopping or blocked from the GPU. A wide-class
-    /// chip serves it from the normal queue; a base-class one from the
-    /// background queue, and only once the normal queue is empty — a GPU
-    /// executing alongside the ANE there makes the normal queue finish
-    /// later.
+    /// Whether the host headroom and lifecycle state allow the GPU to run.
+    fn gpu_permitted(&self) -> bool {
+        !self.stopping && !self.gpu_blocked && self.headroom.borrow().is_ok()
+    }
+
+    /// Whether a cold GPU instance should be spawned. A wide-class chip spawns
+    /// the GPU for normal work or for a full batch of background work (leaving
+    /// small background edits on the ANE); a base-class chip spawns it for
+    /// background work only once the normal queue is empty — a GPU executing
+    /// alongside the ANE there makes the normal queue finish later.
     fn gpu_wanted(&self) -> bool {
         let queued = match self.chip {
-            ChipClass::Wide => self.live_work(&self.normal),
+            ChipClass::Wide => {
+                self.live_work(&self.normal) || self.live_count(&self.background) >= GPU_BATCH
+            }
             ChipClass::Base => !self.live_work(&self.normal) && self.live_work(&self.background),
         };
-        !self.stopping && !self.gpu_blocked && queued && self.headroom.borrow().is_ok()
+        self.gpu_permitted() && queued
+    }
+
+    /// Whether an already-running GPU has queued work it may pull right now.
+    fn gpu_has_work(&self) -> bool {
+        match self.chip {
+            ChipClass::Wide => self.live_work(&self.normal) || self.live_work(&self.background),
+            ChipClass::Base => !self.live_work(&self.normal) && self.live_work(&self.background),
+        }
     }
 
     /// Whether `queue` holds an item whose request is still waiting on it:
@@ -617,13 +666,16 @@ impl<B: Backend> Scheduler<B> {
         })
     }
 
-    /// The queue the GPU draws its batches from: normal on a wide-class
-    /// chip, background on a base one.
-    fn gpu_queue_mut(&mut self) -> &mut BTreeMap<(u32, ItemId), ()> {
-        match self.chip {
-            ChipClass::Wide => &mut self.normal,
-            ChipClass::Base => &mut self.background,
-        }
+    /// How many live (un-cancelled, open-reply) items sit in `queue`.
+    fn live_count(&self, queue: &BTreeMap<(u32, ItemId), ()>) -> usize {
+        queue
+            .keys()
+            .filter(|&&(_, id)| {
+                self.requests
+                    .get(&id.request)
+                    .is_some_and(|request| !request.reply.is_closed())
+            })
+            .count()
     }
 
     /// Registers a request: one item per input, in the queue of its
@@ -801,17 +853,38 @@ impl<B: Backend> Scheduler<B> {
         closed
     }
 
-    /// The GPU pulled: answer with a same-bucket batch off the long end, or
-    /// `Stop` when the GPU is no longer wanted.
+    /// The GPU pulled: answer with a same-bucket batch off the long end, park
+    /// for [`GPU_IDLE_GRACE`] when the queue momentarily empties with headroom
+    /// intact, or send `Stop` when headroom is lost or the server is stopping.
     fn on_gpu_pull(&mut self, reply: oneshot::Sender<GpuJob>) {
         assert!(
             matches!(self.gpu, Gpu::Running),
             "a GPU pull arrived before GpuStarted"
         );
-        if !self.gpu_wanted() {
+        assert!(
+            self.gpu_waiting.is_none(),
+            "the GPU pulled twice without a reply"
+        );
+        self.dispatch_gpu(reply);
+    }
+
+    fn dispatch_gpu(&mut self, reply: oneshot::Sender<GpuJob>) {
+        if !self.gpu_permitted() {
+            self.gpu_idle_deadline = None;
             let _ = reply.send(GpuJob::Stop);
             return;
         }
+        if !self.gpu_has_work() {
+            self.gpu_waiting = Some(reply);
+            if self.gpu_idle_deadline.is_none() {
+                self.gpu_idle_deadline = Some(tokio::time::Instant::now() + GPU_IDLE_GRACE);
+            }
+            return;
+        }
+        // On a wide-class chip the GPU drains `normal` before `background`;
+        // pin the chosen queue for this batch so a bucket-mismatch item always
+        // returns to the same queue it came from.
+        let use_normal = matches!(self.chip, ChipClass::Wide) && self.live_work(&self.normal);
         // The batch's bucket is the longest queued item's; up to
         // `GPU_BATCH` items off the back of the GPU's queue that share it go
         // in one batch.
@@ -819,7 +892,11 @@ impl<B: Backend> Scheduler<B> {
         let mut bucket = None;
         while batch.len() < GPU_BATCH {
             let item = {
-                let queue = self.gpu_queue_mut();
+                let queue = if use_normal {
+                    &mut self.normal
+                } else {
+                    &mut self.background
+                };
                 let Some((&(_, item), &())) = queue.last_key_value() else {
                     break;
                 };
@@ -836,7 +913,12 @@ impl<B: Backend> Scheduler<B> {
                 Some(_) => {
                     // The next batch's bucket: the item goes back.
                     let tokens = self.items[&item].tokens;
-                    self.gpu_queue_mut().insert((tokens, item), ());
+                    let queue = if use_normal {
+                        &mut self.normal
+                    } else {
+                        &mut self.background
+                    };
+                    queue.insert((tokens, item), ());
                     break;
                 }
             }
@@ -844,8 +926,12 @@ impl<B: Backend> Scheduler<B> {
             batch.push((item, entry.ids));
         }
         if batch.is_empty() {
-            let _ = reply.send(GpuJob::Stop);
+            self.gpu_waiting = Some(reply);
+            if self.gpu_idle_deadline.is_none() {
+                self.gpu_idle_deadline = Some(tokio::time::Instant::now() + GPU_IDLE_GRACE);
+            }
         } else {
+            self.gpu_idle_deadline = None;
             self.gpu_in_flight = batch.len();
             let _ = reply.send(GpuJob::Batch(batch));
         }
@@ -910,6 +996,7 @@ impl<B: Backend> Scheduler<B> {
             let _ = reply.send(AneJob::Stop);
             self.ane_stopped = true;
         }
+        self.stop_waiting_gpu();
         let _ = self.fatal_tx.send(error).await;
     }
 

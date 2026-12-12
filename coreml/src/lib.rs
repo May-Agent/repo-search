@@ -105,6 +105,11 @@ pub struct CoreMlEmbedder {
     /// The single declared output's feature name.
     embedding: String,
     dim: usize,
+    /// Reusable `int32` token-id buffer across calls.
+    ids_buf: Vec<i32>,
+    /// Prefilled `f16::ONE` attention mask up to the largest bucket, sliced
+    /// without allocation on every call.
+    ones: Box<[f16]>,
 }
 
 /// Turns request text into token ids: the model's tokenizer loaded without
@@ -145,7 +150,7 @@ impl Encoder {
     /// [`Error::TooLong`] when the encoding exceeds the largest bucket, and
     /// [`Error::Tokenizer`] when encoding fails.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        let ids = self.tokenizer.encode(text, true)?.get_ids().to_vec();
+        let ids = self.tokenizer.encode_fast(text, true)?.get_ids().to_vec();
         let max = self.buckets[self.buckets.len() - 1];
         if ids.len() > max {
             return Err(Error::TooLong {
@@ -179,11 +184,20 @@ impl CoreMlEmbedder {
         }
         let pad = i32::try_from(tokenizer.token_to_id("<pad>").ok_or(Error::NoPadToken)?)
             .expect("vocab fits i32");
+        let max_len = model
+            .manifest()
+            .functions()
+            .iter()
+            .map(|f| f.len)
+            .max()
+            .unwrap_or(0);
         Ok(Self {
             model,
             pad,
             embedding,
             dim,
+            ids_buf: Vec::with_capacity(max_len),
+            ones: vec![f16::ONE; max_len].into_boxed_slice(),
         })
     }
 
@@ -201,9 +215,25 @@ impl CoreMlEmbedder {
     /// [`Error::TooLong`] when `ids` exceeds the largest bucket, and the Core
     /// ML failures above.
     pub fn embed_tokens(&mut self, ids: &[u32]) -> Result<UnitVector, Error> {
-        let ids = token_ids(ids)?;
-        let mask = vec![f16::ONE; ids.len()];
-        let prediction = self.model.predict(&[&self.ids(&ids), &Self::mask(&mask)])?;
+        let max = self.ones.len();
+        if ids.len() > max {
+            return Err(Error::TooLong {
+                tokens: ids.len(),
+                max,
+            });
+        }
+        self.ids_buf.clear();
+        for &id in ids {
+            self.ids_buf
+                .push(i32::try_from(id).map_err(|_| Error::TokenIdTooLarge(id))?);
+        }
+        let ids_input = Sequence {
+            name: INPUT_IDS,
+            values: &self.ids_buf,
+            pad: self.pad,
+        };
+        let mask_input = Self::mask(&self.ones[..self.ids_buf.len()]);
+        let prediction = self.model.predict(&[&ids_input, &mask_input])?;
         self.read(&prediction)
     }
 
@@ -216,34 +246,48 @@ impl CoreMlEmbedder {
     /// [`Error::TooLong`] when an input exceeds the largest bucket, and the
     /// Core ML failures above.
     pub fn embed_tokens_batch(&mut self, ids: &[Vec<u32>]) -> Result<Vec<UnitVector>, Error> {
-        let ids = ids
+        let max = self.ones.len();
+        let total: usize = ids.iter().map(Vec::len).sum();
+        self.ids_buf.clear();
+        self.ids_buf.reserve(total);
+        let mut ranges = Vec::with_capacity(ids.len());
+        for item in ids {
+            if item.len() > max {
+                return Err(Error::TooLong {
+                    tokens: item.len(),
+                    max,
+                });
+            }
+            let start = self.ids_buf.len();
+            for &id in item {
+                self.ids_buf
+                    .push(i32::try_from(id).map_err(|_| Error::TokenIdTooLarge(id))?);
+            }
+            ranges.push(start..self.ids_buf.len());
+        }
+        let ids_inputs: Vec<Sequence<'_, i32>> = ranges
             .iter()
-            .map(|ids| token_ids(ids))
-            .collect::<Result<Vec<_>, _>>()?;
-        let masks: Vec<Vec<f16>> = ids.iter().map(|ids| vec![f16::ONE; ids.len()]).collect();
-        let ids_inputs: Vec<Sequence<'_, i32>> = ids.iter().map(|ids| self.ids(ids)).collect();
-        let mask_inputs: Vec<Sequence<'_, f16>> =
-            masks.iter().map(|mask| Self::mask(mask)).collect();
+            .map(|range| Sequence {
+                name: INPUT_IDS,
+                values: &self.ids_buf[range.clone()],
+                pad: self.pad,
+            })
+            .collect();
+        let mask_inputs: Vec<Sequence<'_, f16>> = ranges
+            .iter()
+            .map(|range| Self::mask(&self.ones[..range.len()]))
+            .collect();
         let items: Vec<[&dyn Input; 2]> = ids_inputs
             .iter()
             .zip(&mask_inputs)
             .map(|(ids, mask)| [ids as &dyn Input, mask as &dyn Input])
             .collect();
         let batch: Vec<&[&dyn Input]> = items.iter().map(|item| item.as_slice()).collect();
-        self.model
-            .predict_batch(&batch)?
+        let predictions = self.model.predict_batch(&batch)?;
+        predictions
             .iter()
             .map(|prediction| self.read(prediction))
             .collect()
-    }
-
-    /// The token-id input for `ids`, padded with `<pad>`.
-    fn ids<'a>(&self, ids: &'a [i32]) -> Sequence<'a, i32> {
-        Sequence {
-            name: INPUT_IDS,
-            values: ids,
-            pad: self.pad,
-        }
     }
 
     /// The attention-mask input over `mask`'s ones, padded with zeros.
@@ -268,11 +312,4 @@ impl CoreMlEmbedder {
             embedding.data().iter().map(|v| v.to_f32()).collect(),
         ))
     }
-}
-
-/// `ids` as the `int32` the model takes.
-fn token_ids(ids: &[u32]) -> Result<Vec<i32>, Error> {
-    ids.iter()
-        .map(|&id| i32::try_from(id).map_err(|_| Error::TokenIdTooLarge(id)))
-        .collect()
 }

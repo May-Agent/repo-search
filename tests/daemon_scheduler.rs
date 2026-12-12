@@ -2089,3 +2089,66 @@ async fn server_client_treats_5xx_as_fatal_without_retry() {
     );
     assert_eq!(server.conns(), vec![1]);
 }
+
+/// A long-only window of at least 16 slots (an ONNX GPU server) batches
+/// contiguous same-class, same-bucket indexing items into multi-input
+/// requests, requeues siblings cleanly when one item in a batch is cancelled
+/// or held, and falls back to individual embeds on an input refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_only_window_batches_same_bucket_indexing_requests() {
+    let (tx, records) = mpsc::channel();
+    let mut fake = FakeEmbeddings::new(tx);
+    let gate = fake.gate_index();
+    let interactive_gate = fake.gate_interactive();
+    fake.fail_input_refusal(hash(1, 100), "over cap");
+    let rig = rig_with(Arc::new(fake), Window { short: 0, long: 32 }).await;
+    let mut log = Vec::new();
+    // 20 short (100-token, bucket 128) + 8 long (500-token, bucket 512) items:
+    // Batch 1 takes the 8 bucket-512 items (batch_len = 8), Batch 2 takes 16
+    // bucket-128 items (batch_len = 16), Batch 3 takes the remaining 4
+    // bucket-128 items (batch_len = 4) — total 28 items in flight.
+    let mut items: Vec<scheduler::PendingItem> = (0..20).map(|seq| pending(seq, 100)).collect();
+    items.extend((20..28).map(|seq| pending(seq, 500)));
+    let mut done = enqueue(&rig, items, IndexClass::Stage1).await;
+    assert_eq!(counts_of(&rig, WORKTREE).await, counts(0, 0, 28, false));
+    wait_started(&mut log, &records, 28);
+    assert!(
+        log.iter()
+            .any(|r| r.kind == Kind::Started && r.batch_len == 16),
+        "same-bucket items pack into 16-item indexing batches: {log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|r| r.kind == Kind::Started && r.batch_len == 8),
+        "bucket boundary splits the 500-token batch cleanly: {log:?}"
+    );
+
+    // Holding one item from the 16-item batch aborts that batch and requeues
+    // its 15 siblings cleanly.
+    let held = hash(10, 100);
+    rig.sched.barrier(REPO, true).await;
+    let docs = send_spot(&rig, vec![pending(10, 100).chunk]).await;
+    wait_cancelled(&mut log, &records, held, 3);
+    interactive_gate.open();
+    answered(docs).await.expect("spot embeds");
+    rig.sched.barrier(REPO, false).await;
+
+    // Opening the index gate embeds every remaining good item and skips the
+    // refused item 1 via per-item fallback without failing its batch siblings.
+    gate.open();
+    stage1(&mut done).await;
+    await_idle(&rig).await;
+    assert_eq!(counts_of(&rig, WORKTREE).await, counts(0, 0, 0, true));
+    let indexed = index_hashes(&mut log, &records);
+    assert_each_once(&indexed);
+    assert!(!indexed.contains(&hash(1, 100)), "refused item skipped");
+    assert!(
+        !indexed.contains(&held),
+        "held item embedded as QueryDocument"
+    );
+    assert_eq!(
+        indexed.len(),
+        26,
+        "all 26 remaining indexing items embedded once each"
+    );
+}

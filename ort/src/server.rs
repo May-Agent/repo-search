@@ -17,6 +17,7 @@
 //! The unix socket carries no bearer check — its file permissions are the
 //! check; TCP listeners authenticate when the server was given a token.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::path::PathBuf;
@@ -231,6 +232,11 @@ impl<'a> Fill<'a> {
         self.longest = longest;
         true
     }
+
+    /// Whether no further input of any length can fit in the remaining budget.
+    fn is_full(&self) -> bool {
+        self.inputs > 0 && (self.inputs + 1) * self.widths.of(self.longest) > self.budget
+    }
 }
 
 /// The smallest of `buckets` (ascending) that holds `len` tokens.
@@ -243,13 +249,12 @@ fn bucket_of(buckets: &[usize], len: usize) -> usize {
 }
 
 /// The most urgent, oldest pending job that still has inputs to hand out.
-fn pick(pending: &[Job]) -> Option<usize> {
+fn pick(pending: &HashMap<u64, Job>) -> Option<u64> {
     pending
-        .iter()
-        .enumerate()
-        .filter(|(_, job)| !job.remaining.is_empty())
-        .min_by_key(|(_, job)| (job.urgency, job.queued))
-        .map(|(index, _)| index)
+        .values()
+        .filter(|job| !job.remaining.is_empty())
+        .min_by_key(|job| (job.urgency, job.queued, job.id))
+        .map(|job| job.id)
 }
 
 /// What the dispatcher receives: new jobs from handlers and finished runs
@@ -279,32 +284,96 @@ struct Work {
 
 /// Assembles the next run for a device: the most urgent, oldest job's next
 /// bucket, filled up to the device's token `budget` with that bucket's
-/// inputs from the jobs of the same urgency, oldest first. A device is
-/// never left on one input while same-bucket inputs wait in other requests
-/// — the daemon sends one input per request — and a more urgent request
-/// still waits at most one run, since lower urgencies never join its run.
+/// inputs from the jobs of the same urgency.
+///
+/// For dynamic-width (`widths.narrow`) providers at non-interactive urgencies,
+/// inputs in the lead bucket are grouped by proximity to the lead input's
+/// token length so every microbatch has tightly matched sequence lengths and
+/// minimal padding waste while the oldest job always makes progress. Urgent
+/// `u=0` requests stay strictly FIFO and are never overtaken by lower urgency.
 fn assemble_run(
-    pending: &mut [Job],
+    pending: &mut HashMap<u64, Job>,
     buckets: &[usize],
     widths: &Widths,
     budget: usize,
 ) -> Option<Work> {
-    let lead = pick(pending)?;
-    let urgency = pending[lead].urgency;
-    let bucket = pending[lead].lead_bucket(buckets);
-    let mut order: Vec<usize> = (0..pending.len())
-        .filter(|&at| pending[at].urgency == urgency && !pending[at].remaining.is_empty())
-        .collect();
-    order.sort_by_key(|&at| pending[at].queued);
+    let lead_id = pick(pending)?;
+    let urgency = pending[&lead_id].urgency;
+    let bucket = pending[&lead_id].lead_bucket(buckets);
     let overtaken = pending
-        .iter()
+        .values()
         .filter(|other| other.urgency > urgency)
         .count() as u64;
     let mut fill = Fill::new(widths, budget);
     let mut parts = Vec::new();
     let mut batch = Vec::new();
-    for at in order {
-        let job = &mut pending[at];
+    if widths.narrow && urgency.get() > 0 {
+        let lead_len = pending[&lead_id].remaining[0].1.len();
+        let mut candidates: Vec<(usize, usize, Instant, u64, usize)> = Vec::new();
+        for job in pending.values() {
+            if job.urgency != urgency || job.remaining.is_empty() {
+                continue;
+            }
+            for (rem_pos, (_, ids)) in job.remaining.iter().enumerate() {
+                if bucket_of(buckets, ids.len()) == bucket {
+                    candidates.push((
+                        ids.len().abs_diff(lead_len),
+                        ids.len(),
+                        job.queued,
+                        job.id,
+                        rem_pos,
+                    ));
+                }
+            }
+        }
+        candidates.sort_unstable();
+        let mut selected: HashMap<u64, Vec<usize>> = HashMap::new();
+        for &(_, len, _, job_id, rem_pos) in &candidates {
+            if fill.admit(len) {
+                selected.entry(job_id).or_default().push(rem_pos);
+                if fill.is_full() {
+                    break;
+                }
+            }
+        }
+        let mut selected_jobs: Vec<(u64, Vec<usize>)> = selected.into_iter().collect();
+        selected_jobs.sort_unstable_by_key(|(job_id, _)| *job_id);
+        for (job_id, mut positions) in selected_jobs {
+            positions.sort_unstable();
+            let job = pending.get_mut(&job_id).expect("selected job exists");
+            if !job.counted {
+                job.counted = true;
+                job.wait = job.queued.elapsed();
+                job.overtaken = overtaken;
+            }
+            let mut pos_iter = positions.into_iter().peekable();
+            let mut kept = Vec::with_capacity(job.remaining.len());
+            let mut taken_count = 0usize;
+            for (rem_pos, (index, ids)) in
+                std::mem::take(&mut job.remaining).into_iter().enumerate()
+            {
+                if pos_iter.peek() == Some(&rem_pos) {
+                    pos_iter.next();
+                    parts.push((job_id, index));
+                    batch.push(ids);
+                    taken_count += 1;
+                } else {
+                    kept.push((index, ids));
+                }
+            }
+            job.remaining = kept;
+            job.outstanding += taken_count;
+        }
+        return Some(Work { parts, batch });
+    }
+    let mut order: Vec<(Instant, u64)> = pending
+        .values()
+        .filter(|job| job.urgency == urgency && !job.remaining.is_empty())
+        .map(|job| (job.queued, job.id))
+        .collect();
+    order.sort_unstable();
+    for (_, id) in order {
+        let job = pending.get_mut(&id).expect("listed job exists");
         let taken = job.take_matching(buckets, bucket, &mut fill);
         if taken.is_empty() {
             continue;
@@ -315,7 +384,7 @@ fn assemble_run(
             job.overtaken = overtaken;
         }
         for (index, ids) in taken {
-            parts.push((job.id, index));
+            parts.push((id, index));
             batch.push(ids);
         }
     }
@@ -340,6 +409,40 @@ struct Shared {
     /// The last request-handling moment; the idle exit counts from it and
     /// re-arms when it changes.
     activity: watch::Sender<Instant>,
+}
+
+/// Cross-platform SIGTERM receiver: waits on `SIGTERM` on unix and stays
+/// pending on platforms without POSIX signals (where `ctrl_c` handles shutdown).
+#[cfg(unix)]
+struct Terminate(tokio::signal::unix::Signal);
+
+#[cfg(not(unix))]
+struct Terminate;
+
+impl Terminate {
+    fn new() -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self(tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::terminate(),
+            )?))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self)
+        }
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = self.0.recv().await;
+        }
+        #[cfg(not(unix))]
+        {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// Runs the server until it idle-exits, receives a shutdown signal, or
@@ -403,8 +506,7 @@ pub async fn run(config: Config) -> Result<(), Error> {
         });
     }
 
-    #[cfg(unix)]
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut term = Terminate::new()?;
 
     loop {
         // The idle deadline: pushed by every request, suspended while a
@@ -506,7 +608,7 @@ fn dispatcher(
     drop(events);
 
     let mut idle: Vec<usize> = (0..workers.len()).collect();
-    let mut pending: Vec<Job> = Vec::new();
+    let mut pending: HashMap<u64, Job> = HashMap::new();
     let mut next_id = 0u64;
     loop {
         // Hand runs to idle devices, most urgent job first.
@@ -537,14 +639,30 @@ fn dispatcher(
     }
 }
 
+/// Assumed token width when sizing the indexing window for a narrow-padding
+/// provider: short chunks frequently sit around 32–64 tokens rather than
+/// filling the smallest bucket, so counting at this width keeps runs full
+/// once only short chunks remain.
+const NARROW_WINDOW_WIDTH: usize = 64;
+
+/// Upper bound on one device's window contribution so a large multi-GPU host
+/// keeps daemon memory and pending queue depth bounded.
+const MAX_DEVICE_WINDOW: usize = 512;
+
 /// The indexing window that keeps every device fed: per device, enough of
-/// the daemon's longest items for one run running and one queued. Items
-/// are counted at the smallest bucket, so the window still fills a run
-/// once only short items remain.
+/// the daemon's longest items for one run running and one queued.
 fn window(embedders: &[OrtEmbedder]) -> Window {
     let long = embedders
         .iter()
-        .map(|embedder| 2 * embedder.run_tokens().div_ceil(embedder.widths().smallest()))
+        .map(|embedder| {
+            let widths = embedder.widths();
+            let unit = if widths.narrow {
+                widths.smallest().min(NARROW_WINDOW_WIDTH)
+            } else {
+                widths.smallest()
+            };
+            (2 * embedder.run_tokens().div_ceil(unit)).min(MAX_DEVICE_WINDOW)
+        })
         .sum::<usize>();
     Window {
         short: 0,
@@ -556,16 +674,17 @@ fn window(embedders: &[OrtEmbedder]) -> Window {
 /// failed: the job got the error and `fatal` was sent.
 fn absorb(
     message: Msg,
-    pending: &mut Vec<Job>,
+    pending: &mut HashMap<u64, Job>,
     next_id: &mut u64,
     idle: &mut Vec<usize>,
     fatal: &mpsc::Sender<String>,
 ) -> bool {
     match message {
         Msg::Job(mut job) => {
-            job.id = *next_id;
+            let id = *next_id;
             *next_id += 1;
-            pending.push(job);
+            job.id = id;
+            pending.insert(id, job);
         }
         Msg::Done {
             worker,
@@ -581,27 +700,21 @@ fn absorb(
                         "a run returns one vector per input"
                     );
                     for ((id, index), vector) in parts.iter().zip(vectors) {
-                        let position = pending
-                            .iter()
-                            .position(|candidate| candidate.id == *id)
-                            .expect("a job stays pending until its inputs are placed");
-                        pending[position].place(*index, vector);
+                        pending
+                            .get_mut(id)
+                            .expect("a job stays pending until its inputs are placed")
+                            .place(*index, vector);
                     }
                     for (id, _) in &parts {
-                        if let Some(position) = pending.iter().position(|job| job.id == *id)
-                            && pending[position].is_done()
-                        {
-                            pending.swap_remove(position).finish();
+                        if pending.get(id).is_some_and(Job::is_done) {
+                            pending.remove(id).expect("checked").finish();
                         }
                     }
                 }
                 Err(message) => {
                     for (id, _) in &parts {
-                        if let Some(position) = pending.iter().position(|job| job.id == *id) {
-                            let _ = pending
-                                .swap_remove(position)
-                                .reply
-                                .send(Err(message.clone()));
+                        if let Some(job) = pending.remove(id) {
+                            let _ = job.reply.send(Err(message.clone()));
                         }
                     }
                     let _ = fatal.try_send(message);
@@ -766,14 +879,7 @@ async fn embeddings(shared: Arc<Shared>, request: Request<Incoming>) -> Response
         }
     };
     let encoder = ready.encoder.clone();
-    let ids = match tokio::task::spawn_blocking(move || {
-        inputs
-            .iter()
-            .map(|input| encoder.encode(input))
-            .collect::<Result<Vec<_>, _>>()
-    })
-    .await
-    {
+    let ids = match tokio::task::spawn_blocking(move || encoder.encode_batch(inputs)).await {
         Ok(Ok(ids)) => ids,
         Ok(Err(EmbedError::TooLong { tokens, max })) => {
             return reply(
@@ -1140,13 +1246,17 @@ mod tests {
         assert_eq!(vectors, [vector(0.0), vector(2.0), vector(3.0)]);
     }
 
+    fn pending_map(jobs: impl IntoIterator<Item = Job>) -> HashMap<u64, Job> {
+        jobs.into_iter().map(|job| (job.id, job)).collect()
+    }
+
     #[test]
     fn a_run_gathers_single_input_requests() {
-        let mut pending = Vec::new();
+        let mut pending = HashMap::new();
         let mut replies = Vec::new();
         for id in 0..(ROOM + 8) as u64 {
             let (job, rx) = numbered(id, 3, &[2]);
-            pending.push(job);
+            pending.insert(id, job);
             replies.push(rx);
         }
         let w = widths(false);
@@ -1164,7 +1274,7 @@ mod tests {
         let (mut same_urgency, _b) = numbered(1, 0, &[2, 12]);
         same_urgency.queued = query.queued + Duration::from_millis(1);
         let (bulk, _c) = numbered(2, 3, &[12]);
-        let mut pending = vec![bulk, same_urgency, query];
+        let mut pending = pending_map([bulk, same_urgency, query]);
         // The query leads (bucket 16); the bucket-16 input of the other
         // urgency-0 request joins, the bucket-4 input and the bulk job
         // do not.
@@ -1180,7 +1290,7 @@ mod tests {
         let (a, mut rx_a) = numbered(0, 3, &[2]);
         let (b, mut rx_b) = numbered(1, 3, &[2]);
         let (c, mut rx_c) = numbered(2, 3, &[2, 12]);
-        let mut pending = vec![a, b, c];
+        let mut pending = pending_map([a, b, c]);
         let run = assemble_run(&mut pending, &BUCKETS, &widths(false), UNBOUNDED).expect("work");
         let (fatal, mut fatal_rx) = mpsc::channel(1);
         let keep_going = absorb(
@@ -1208,7 +1318,7 @@ mod tests {
     fn a_finished_run_completes_the_jobs_it_carried() {
         let (a, mut rx_a) = numbered(0, 3, &[2]);
         let (b, mut rx_b) = numbered(1, 3, &[2, 12]);
-        let mut pending = vec![a, b];
+        let mut pending = pending_map([a, b]);
         let run = assemble_run(&mut pending, &BUCKETS, &widths(false), UNBOUNDED).expect("work");
         assert_eq!(run.parts, [(0, 0), (1, 0)]);
         let (fatal, _fatal_rx) = mpsc::channel(1);
@@ -1234,18 +1344,72 @@ mod tests {
 
     #[test]
     fn pick_prefers_urgency_then_age_and_skips_dispatched_jobs() {
-        let (mut spent, _a) = job(0, &[2]);
+        let (mut spent, _a) = numbered(0, 0, &[2]);
         spent.take_matching(&BUCKETS, 4, &mut Fill::new(&widths(false), UNBOUNDED));
-        let (older, _b) = job(2, &[2]);
-        let (mut newer, _c) = job(2, &[2]);
+        let (older, _b) = numbered(2, 2, &[2]);
+        let (mut newer, _c) = numbered(1, 2, &[2]);
         newer.queued = older.queued + Duration::from_millis(1);
-        let (urgent, _d) = job(1, &[2]);
-        let mut pending = vec![spent, newer, older, urgent];
-        // Index 0 has nothing left to hand out; index 3 is the most urgent.
+        let (urgent, _d) = numbered(3, 1, &[2]);
+        let mut pending = pending_map([spent, newer, older, urgent]);
+        // Job 0 has nothing left to hand out; job 3 is the most urgent.
         assert_eq!(pick(&pending), Some(3));
-        pending.pop();
-        // Equal urgency: the earlier-queued job (index 2) wins.
+        pending.remove(&3);
+        // Equal urgency: the earlier-queued job (id 2) wins.
         assert_eq!(pick(&pending), Some(2));
-        assert_eq!(pick(&[]), None);
+        assert_eq!(pick(&HashMap::new()), None);
+    }
+
+    #[test]
+    fn narrow_assemble_groups_by_token_length_and_keeps_u0_fifo() {
+        let buckets = [128, 256, 512];
+        let w = Widths {
+            narrow: true,
+            buckets: buckets.into(),
+        };
+        let base = Instant::now();
+        // Mix of short (16..28) and long (120..128) inputs all inside bucket 128.
+        let specs: &[(u64, usize, u64)] = &[
+            (0, 16, 0),
+            (1, 128, 1),
+            (2, 20, 2),
+            (3, 124, 3),
+            (4, 24, 4),
+            (5, 120, 5),
+            (6, 28, 6),
+        ];
+        let mut pending = HashMap::new();
+        let mut replies = Vec::new();
+        for &(id, len, ms) in specs {
+            let (mut j, rx) = numbered(id, 3, &[len]);
+            j.queued = base + Duration::from_millis(ms);
+            pending.insert(id, j);
+            replies.push(rx);
+        }
+        // Budget 128 holds all four short inputs (4 * 32 = 128) without mixing
+        // in the 120..128 inputs that arrived earlier than some short ones.
+        let first = assemble_run(&mut pending, &buckets, &w, 128).expect("first");
+        let mut first_lens: Vec<usize> = first.batch.iter().map(Vec::len).collect();
+        first_lens.sort_unstable();
+        assert_eq!(first_lens, [16, 20, 24, 28]);
+
+        // Next run takes the remaining long inputs together (3 * 128 = 384).
+        let second = assemble_run(&mut pending, &buckets, &w, 384).expect("second");
+        let mut second_lens: Vec<usize> = second.batch.iter().map(Vec::len).collect();
+        second_lens.sort_unstable();
+        assert_eq!(second_lens, [120, 124, 128]);
+        assert!(assemble_run(&mut pending, &buckets, &w, 384).is_none());
+
+        // Urgent u=0 requests stay strictly FIFO even on narrow providers.
+        let (mut q0, _r0) = numbered(10, 0, &[16]);
+        q0.queued = base;
+        let (mut q1, _r1) = numbered(11, 0, &[120]);
+        q1.queued = base + Duration::from_millis(1);
+        let (mut q2, _r2) = numbered(12, 0, &[16]);
+        q2.queued = base + Duration::from_millis(2);
+        let mut urgent = pending_map([q0, q1, q2]);
+        // Budget 256 fits q0 (16) + q1 (120) at width 120 (2 * 120 = 240); q2
+        // does not overtake q1.
+        let run = assemble_run(&mut urgent, &buckets, &w, 256).expect("urgent");
+        assert_eq!(run.parts, [(10, 0), (11, 0)]);
     }
 }
