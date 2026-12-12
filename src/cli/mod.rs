@@ -165,9 +165,26 @@ fn mb(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / 1e6)
 }
 
-/// The worktree `cwd` belongs to, as `git rev-parse` prints it — the
-/// daemon canonicalizes and checks it.
+/// The worktree `cwd` belongs to, resolved in-process without spawning `git`
+/// (falling back to `git rev-parse` only when git discovery environment
+/// overrides are set) — the daemon canonicalizes and checks it.
 async fn resolve_worktree(cwd: &Path) -> Result<PathBuf, String> {
+    let owned = cwd.to_path_buf();
+    let discovered = tokio::task::spawn_blocking(move || crate::daemon::discover_worktree(&owned))
+        .await
+        .map_err(|e| format!("worktree discovery failed: {e}"))?;
+    match discovered {
+        crate::daemon::WorktreeDiscovery::Found(found) => Ok(found.toplevel),
+        crate::daemon::WorktreeDiscovery::NotAWorktree => {
+            Err(format!("{} is not inside a git worktree", cwd.display()))
+        }
+        crate::daemon::WorktreeDiscovery::Fallback => resolve_worktree_git(cwd).await,
+    }
+}
+
+/// Subprocess fallback for [`resolve_worktree`] when git discovery
+/// environment overrides (`GIT_DIR`, etc.) are set.
+async fn resolve_worktree_git(cwd: &Path) -> Result<PathBuf, String> {
     let output = tokio::process::Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -339,5 +356,37 @@ fn reply_kind(last: &Final) -> &'static str {
         Final::Indexed { .. } => "indexed",
         Final::Collection(_) => "collection",
         Final::Error(_) => "error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_worktree_finds_root_from_subdir_and_rejects_outside() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("a/b")).expect("mkdir");
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-b", "main"])
+            .output()
+            .expect("git init");
+        assert!(out.status.success());
+
+        let resolved = resolve_worktree(&repo.join("a/b"))
+            .await
+            .expect("resolves worktree from subdir");
+        let expected = crate::daemon::spelling::canonical(&repo).expect("canonicalizes");
+        assert_eq!(resolved, expected);
+
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let err = resolve_worktree(&outside)
+            .await
+            .expect_err("outside rejects");
+        assert!(err.contains("is not inside a git worktree"), "{err}");
     }
 }

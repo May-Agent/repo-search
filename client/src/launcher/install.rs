@@ -20,11 +20,12 @@ use askama::Template;
 
 use super::kqueue::{DirWatch, ExitWatch};
 use super::launchd::{
-    LaunchAgent, ServerAgent, ServerConfig, domain, user_default_tcp, user_labels,
+    LaunchAgent, ServerAgent, ServerConfig, TcpListen, default_tcp_for, domain, labels_for,
+    user_default_tcp, user_labels,
 };
 use super::paths::{
-    UserPaths, lock_path, log_path, plist_path, server_caches_dir, server_config_path,
-    server_log_path, server_socket_path, socket_path,
+    SocketPath, UserPaths, home, lock_path, log_path, login_home, plist_path, server_caches_dir,
+    server_config_path, server_log_path, server_socket_path, socket_path,
 };
 use super::{DAEMON_IDLE_EXIT, SERVER_IDLE_EXIT, SOCKET_TIMEOUT, TEARDOWN_TIMEOUT};
 use crate::protocol::BuildId;
@@ -167,6 +168,206 @@ impl AgentConfig {
     pub fn service(&self) -> String {
         format!("{}/{}", self.domain, self.agent.label())
     }
+}
+
+/// Inputs for the per-user embedding-server agent before [`program_alias`]
+/// hashes the binary and maintains `bin_dir`.
+///
+/// On [`Check::Fast`], if the installed server plist already names an alias
+/// in `bin_dir` whose [`BuildId`] matches `program_build` (same inode, size
+/// and mtime — the hard link `program_alias` creates), the plist bytes match
+/// the re-rendered agent for that alias, and the server socket exists,
+/// [`DeferredServer::is_current_fast`] confirms the agent is current without
+/// reading/hashing `program` or touching `bin_dir`.
+pub(crate) struct DeferredServer {
+    pub(crate) domain: String,
+    pub(crate) plist: PathBuf,
+    pub(crate) lock: PathBuf,
+    pub(crate) label: String,
+    pub(crate) program: PathBuf,
+    pub(crate) program_build: BuildId,
+    pub(crate) bin_dir: PathBuf,
+    pub(crate) caches: PathBuf,
+    pub(crate) socket: SocketPath,
+    pub(crate) idle_exit: Duration,
+    pub(crate) token_file: Option<PathBuf>,
+    pub(crate) tcp: Option<TcpListen>,
+    pub(crate) stderr: PathBuf,
+    pub(crate) timeouts: Timeouts,
+}
+
+impl DeferredServer {
+    fn server_agent(&self, program: PathBuf, build: String) -> ServerAgent {
+        ServerAgent {
+            label: self.label.clone(),
+            program,
+            socket: self.socket.clone(),
+            idle_exit: self.idle_exit,
+            build,
+            model_cache: None,
+            token_file: self.token_file.clone(),
+            tcp: self.tcp,
+            stderr: self.stderr.clone(),
+        }
+    }
+
+    /// Cheap warm-path check: confirms the installed server plist, its
+    /// hard-linked alias and the server socket are current without hashing
+    /// `program` or scanning `bin_dir`.
+    pub(crate) fn is_current_fast(&self) -> Result<bool, InstallError> {
+        if !self.socket.as_path().exists() {
+            return Ok(false);
+        }
+        let Some(on_disk) = read_plist(&self.plist)? else {
+            return Ok(false);
+        };
+        let Some(alias) = installed_server_alias(&on_disk, &self.bin_dir) else {
+            return Ok(false);
+        };
+        if BuildId::of_file(&alias).ok() != Some(self.program_build) {
+            return Ok(false);
+        }
+        let desired = self
+            .server_agent(alias, self.program_build.to_string())
+            .render()?;
+        Ok(on_disk.as_slice() == desired.as_bytes())
+    }
+
+    /// Computes the binary's content-addressed alias, prunes stale aliases
+    /// and their Core ML caches, and builds the concrete [`AgentConfig`].
+    pub(crate) fn resolve(&self) -> Result<AgentConfig, InstallError> {
+        let alias = program_alias(&self.bin_dir, &self.caches, &self.program)
+            .map_err(|e| io_err("cannot create", &self.bin_dir, e))?;
+        let build = BuildId::of_file(&alias)
+            .map_err(|e| io_err("cannot read", &alias, e))?
+            .to_string();
+        Ok(AgentConfig {
+            domain: self.domain.clone(),
+            plist: self.plist.clone(),
+            lock: self.lock.clone(),
+            agent: Plist::Server(self.server_agent(alias, build)),
+            timeouts: Timeouts {
+                teardown: self.timeouts.teardown,
+                socket: self.timeouts.socket,
+            },
+        })
+    }
+}
+
+/// Resolves both per-user LaunchAgents from one lookup of `$HOME`, the login
+/// directory, `UserPaths`, `server.toml` and `BuildId::of_file(&program)`,
+/// deferring [`program_alias`] (binary hashing and `bin_dir` maintenance)
+/// until the server agent actually needs installation or replacement.
+pub(crate) fn user_agents(program: PathBuf) -> io::Result<(DeferredServer, AgentConfig)> {
+    let user_home = home()?;
+    let login = login_home()?;
+    let paths = UserPaths::for_home(&user_home)?;
+    let (daemon_label, server_label) = labels_for(&user_home, &login);
+    let default_tcp = default_tcp_for(&user_home, &login);
+    let server_config = ServerConfig::load(&paths.config.join("server.toml"), default_tcp)
+        .map_err(io::Error::other)?;
+    let program_build = BuildId::of_file(&program)?;
+    let user_domain = domain();
+    let lock = paths.state.join("install.lock");
+    let daemon_socket = SocketPath::new(paths.runtime.join("daemon.sock"))?;
+    let server_socket = SocketPath::new(paths.runtime.join("server.sock"))?;
+
+    let server = DeferredServer {
+        domain: user_domain.clone(),
+        plist: user_home.join(format!("Library/LaunchAgents/{server_label}.plist")),
+        lock: lock.clone(),
+        label: server_label,
+        program: program.clone(),
+        program_build,
+        bin_dir: paths.state.join("bin"),
+        caches: login.join("Library/Caches"),
+        socket: server_socket.clone(),
+        idle_exit: SERVER_IDLE_EXIT,
+        token_file: server_config.token_file,
+        tcp: server_config.tcp,
+        stderr: paths.logs.join("server.log"),
+        timeouts: Timeouts {
+            teardown: TEARDOWN_TIMEOUT,
+            socket: SOCKET_TIMEOUT,
+        },
+    };
+    let daemon = AgentConfig {
+        domain: user_domain,
+        plist: user_home.join(format!("Library/LaunchAgents/{daemon_label}.plist")),
+        lock,
+        agent: Plist::Daemon(LaunchAgent {
+            label: daemon_label,
+            build: program_build.to_string(),
+            program,
+            socket: daemon_socket,
+            idle_exit: DAEMON_IDLE_EXIT,
+            model_cache: None,
+            state_dir: None,
+            server_socket,
+            stderr: paths.logs.join("daemon.log"),
+        }),
+        timeouts: Timeouts {
+            teardown: TEARDOWN_TIMEOUT,
+            socket: SOCKET_TIMEOUT,
+        },
+    };
+    Ok((server, daemon))
+}
+
+/// Extracts the server executable alias from an installed server plist if it
+/// lives directly under `bin_dir` and has the `search-<16 hex>` name shape
+/// produced by [`server_program_name`].
+fn installed_server_alias(plist: &[u8], bin_dir: &Path) -> Option<PathBuf> {
+    const PREFIX: &str = "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>";
+    const SUFFIX: &str = "</string>\n\t\t<string>--server</string>";
+    let text = std::str::from_utf8(plist).ok()?;
+    let after = text.split_once(PREFIX)?.1;
+    let raw = after.split_once(SUFFIX)?.0;
+    let alias = PathBuf::from(unescape_html(raw));
+    if alias.parent() != Some(bin_dir) {
+        return None;
+    }
+    let hex = alias.file_name()?.to_str()?.strip_prefix("search-")?;
+    if hex.len() != 16 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    Some(alias)
+}
+
+/// Reverses askama's `escape = "html"` entity encoding in a single pass so a
+/// re-rendered plist byte-compares identically even when a path contains XML
+/// special characters.
+fn unescape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let decoded = [
+            ("&#34;", '"'),
+            ("&#38;", '&'),
+            ("&#39;", '\''),
+            ("&#60;", '<'),
+            ("&#62;", '>'),
+            ("&amp;", '&'),
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+            ("&apos;", '\''),
+            ("&#x27;", '\''),
+        ]
+        .into_iter()
+        .find_map(|(entity, ch)| rest.strip_prefix(entity).map(|tail| (ch, tail)));
+        if let Some((ch, tail)) = decoded {
+            out.push(ch);
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The executable name the server agent runs under: `search-` plus a
@@ -873,5 +1074,100 @@ mod tests {
         std::fs::write(&next, b"build two").expect("the next build writes");
         std::fs::rename(&next, &program).expect("the next build renames");
         assert_ne!(before, render(&program));
+    }
+
+    #[test]
+    fn deferred_server_fast_check_skips_hashing_when_current_and_detects_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("a tempdir");
+        // Include XML-special characters in the bin dir to exercise entity round-tripping.
+        let bin_dir = tmp.path().join("bin & 'aliases'");
+        let caches = tmp.path().join("Caches");
+        let plist = tmp.path().join("server.plist");
+        let socket = SocketPath::new(tmp.path().join("server.sock")).unwrap();
+        let program = tmp.path().join("search");
+        std::fs::write(&program, b"build one").expect("the program writes");
+        std::fs::write(socket.as_path(), b"").expect("the socket placeholder writes");
+
+        let make_deferred = |program: &Path, tcp: Option<TcpListen>| DeferredServer {
+            domain: "user/501".to_owned(),
+            plist: plist.clone(),
+            lock: tmp.path().join("install.lock"),
+            label: "com.github.may-agent.repo-search.server.test".to_owned(),
+            program: program.to_path_buf(),
+            program_build: BuildId::of_file(program).expect("stats program"),
+            bin_dir: bin_dir.clone(),
+            caches: caches.clone(),
+            socket: socket.clone(),
+            idle_exit: SERVER_IDLE_EXIT,
+            token_file: None,
+            tcp,
+            stderr: tmp.path().join("server.log"),
+            timeouts: Timeouts {
+                teardown: TEARDOWN_TIMEOUT,
+                socket: SOCKET_TIMEOUT,
+            },
+        };
+
+        // Before install, the fast check misses.
+        let deferred = make_deferred(&program, Some(TcpListen::DEFAULT));
+        assert!(
+            !deferred.is_current_fast().expect("fast check runs"),
+            "missing plist misses fast check"
+        );
+
+        // Resolve creates the alias and we persist the rendered plist.
+        let resolved = deferred.resolve().expect("resolves");
+        std::fs::write(&plist, resolved.agent.render().expect("renders")).expect("writes plist");
+
+        // Make `program` unreadable (mode 0o000): `stat` still succeeds, so
+        // `is_current_fast` must succeed without ever opening or hashing `program`!
+        let mut perms = std::fs::metadata(&program).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&program, perms).expect("chmod 000");
+
+        let warm = make_deferred(&program, Some(TcpListen::DEFAULT));
+        let fast_ok = warm.is_current_fast().expect("warm fast check succeeds");
+        // Restore permissions before assertions so tempdir cleanup always works.
+        let mut restore = std::fs::metadata(&program).unwrap().permissions();
+        restore.set_mode(0o644);
+        std::fs::set_permissions(&program, restore).expect("chmod 644");
+        assert!(
+            fast_ok,
+            "warm fast check hits without opening/hashing program"
+        );
+
+        // Changing server.toml (e.g. disabling TCP) misses the fast check.
+        assert!(
+            !make_deferred(&program, None)
+                .is_current_fast()
+                .expect("fast check runs"),
+            "config change misses fast check"
+        );
+
+        // Replacing the binary at the same path misses the fast check.
+        let next = tmp.path().join("search-new");
+        std::fs::write(&next, b"build two").expect("writes next build");
+        std::fs::rename(&next, &program).expect("renames over program");
+        assert!(
+            !make_deferred(&program, Some(TcpListen::DEFAULT))
+                .is_current_fast()
+                .expect("fast check runs"),
+            "replaced binary misses fast check"
+        );
+
+        // Removing the socket misses the fast check.
+        let resolved2 = make_deferred(&program, Some(TcpListen::DEFAULT))
+            .resolve()
+            .expect("resolves replacement");
+        std::fs::write(&plist, resolved2.agent.render().expect("renders")).expect("writes plist");
+        std::fs::remove_file(socket.as_path()).expect("removes socket");
+        assert!(
+            !make_deferred(&program, Some(TcpListen::DEFAULT))
+                .is_current_fast()
+                .expect("fast check runs"),
+            "missing socket misses fast check"
+        );
     }
 }

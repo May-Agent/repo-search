@@ -4,7 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::install::{
-    Agent, AgentConfig, Check, InstallError, Launchctl, SystemLaunchctl, ensure_agent,
+    Agent, AgentConfig, Check, DeferredServer, InstallError, Launchctl, SystemLaunchctl,
+    ensure_agent, user_agents,
 };
 use super::{Launcher, Report};
 use crate::client::ClientError;
@@ -17,9 +18,45 @@ pub struct LaunchdAgents<L: Launchctl> {
     parts: Option<Parts<L>>,
 }
 
+/// The embedding server's agent specification: either already resolved (as
+/// passed to [`LaunchdAgents::new`], or once a deferred spec has resolved)
+/// or deferred so warm [`Check::Fast`] checks avoid hashing the binary.
+enum ServerAgentSpec {
+    Resolved(AgentConfig),
+    Deferred(DeferredServer),
+}
+
+impl ServerAgentSpec {
+    fn plist(&self) -> &Path {
+        match self {
+            Self::Resolved(config) => &config.plist,
+            Self::Deferred(deferred) => &deferred.plist,
+        }
+    }
+
+    fn ensure<L: Launchctl>(
+        &mut self,
+        launchctl: &mut L,
+        check: Check,
+    ) -> Result<Agent, InstallError> {
+        match self {
+            Self::Resolved(config) => ensure_agent(config, launchctl, check),
+            Self::Deferred(deferred) => {
+                if matches!(check, Check::Fast) && deferred.is_current_fast()? {
+                    return Ok(Agent::Current);
+                }
+                let resolved = deferred.resolve()?;
+                let outcome = ensure_agent(&resolved, launchctl, check);
+                *self = Self::Resolved(resolved);
+                outcome
+            }
+        }
+    }
+}
+
 struct Parts<L> {
     /// The embedding server's agent, ensured before the daemon's.
-    server_agent: AgentConfig,
+    server_agent: ServerAgentSpec,
     /// The daemon agent the client keeps current.
     agent: AgentConfig,
     /// The `launchctl` implementation.
@@ -36,9 +73,14 @@ impl LaunchdAgents<SystemLaunchctl> {
     /// When the user's paths do not resolve, `server.toml` is invalid or
     /// `program` cannot be stat'ed.
     pub fn user(program: PathBuf) -> io::Result<Self> {
-        let server_agent = AgentConfig::server(program.clone())?;
-        let agent = AgentConfig::user(program)?;
-        Ok(Self::new(server_agent, agent, SystemLaunchctl))
+        let (server_agent, agent) = user_agents(program)?;
+        Ok(Self {
+            parts: Some(Parts {
+                server_agent: ServerAgentSpec::Deferred(server_agent),
+                agent,
+                launchctl: SystemLaunchctl,
+            }),
+        })
     }
 }
 
@@ -47,7 +89,7 @@ impl<L: Launchctl> LaunchdAgents<L> {
     pub fn new(server_agent: AgentConfig, agent: AgentConfig, launchctl: L) -> Self {
         Self {
             parts: Some(Parts {
-                server_agent,
+                server_agent: ServerAgentSpec::Resolved(server_agent),
                 agent,
                 launchctl,
             }),
@@ -66,13 +108,13 @@ impl<L: Launchctl + Send + 'static> LaunchdAgents<L> {
         let parts = self.parts.take().expect("no install step is in flight");
         let (parts, server, daemon) = tokio::task::spawn_blocking(move || {
             let Parts {
-                server_agent,
+                mut server_agent,
                 agent,
                 mut launchctl,
             } = parts;
             // The server agent first, then the daemon's — sequentially, so
             // the shared install lock serializes the two agents' steps.
-            let server = ensure_agent(&server_agent, &mut launchctl, check);
+            let server = server_agent.ensure(&mut launchctl, check);
             let daemon = ensure_agent(&agent, &mut launchctl, check);
             (
                 Parts {
@@ -86,7 +128,10 @@ impl<L: Launchctl + Send + 'static> LaunchdAgents<L> {
         })
         .await
         .expect("the install thread does not panic");
-        let report = report_both([(server, &parts.server_agent), (daemon, &parts.agent)]);
+        let report = report_both([
+            (server, parts.server_agent.plist()),
+            (daemon, parts.agent.plist.as_path()),
+        ]);
         self.parts = Some(parts);
         report
     }
@@ -125,11 +170,11 @@ impl<L: Launchctl + Send + 'static> Launcher for LaunchdAgents<L> {
 
 /// The server agent's then the daemon agent's `ensure` outcome as one
 /// report, ending at the first error.
-fn report_both(outcomes: [(Result<Agent, InstallError>, &AgentConfig); 2]) -> Report {
+fn report_both(outcomes: [(Result<Agent, InstallError>, &Path); 2]) -> Report {
     let mut report = Report::default();
-    for (outcome, config) in outcomes {
+    for (outcome, plist) in outcomes {
         match outcome {
-            Ok(outcome) => report.notes.extend(announcement(outcome, config)),
+            Ok(outcome) => report.notes.extend(announcement(outcome, plist)),
             Err(error) => {
                 report.error = Some(error.to_string());
                 break;
@@ -141,13 +186,13 @@ fn report_both(outcomes: [(Result<Agent, InstallError>, &AgentConfig); 2]) -> Re
 
 /// The `installed`/`replaced` stderr line an install outcome reports —
 /// written on a TTY or not.
-fn announcement(outcome: Agent, agent: &AgentConfig) -> Option<String> {
+fn announcement(outcome: Agent, plist: &Path) -> Option<String> {
     match outcome {
         Agent::Current => None,
-        Agent::Installed => Some(format!("installed launch agent {}", agent.plist.display())),
+        Agent::Installed => Some(format!("installed launch agent {}", plist.display())),
         Agent::Replaced(reason) => Some(format!(
             "replaced launch agent {} ({reason})",
-            agent.plist.display()
+            plist.display()
         )),
     }
 }

@@ -730,9 +730,14 @@ impl<T: Tokens> Owner<T> {
     async fn prime(&mut self, model: &Arc<Embedding<T>>) -> Result<(), String> {
         let index = self.index.clone().expect("opened");
         let root = self.root.clone();
+        let git_dir = self.git_dir.clone();
+        let common_dir = self.common_dir.clone();
         let reconciler = self.reconciler();
-        let (counts, head, unchunkables) =
-            tokio::join!(reconciler.counts(), git_head(&root), index.unchunkables());
+        let (counts, head, unchunkables) = tokio::join!(
+            reconciler.counts(),
+            git_head(&root, &git_dir, &common_dir),
+            index.unchunkables()
+        );
         counts.map_err(|e| e.to_string())?;
         let unchunkables = unchunkables.map_err(|e| e.to_string())?;
         let books = reconciler.books().expect("counting loaded the books");
@@ -1040,7 +1045,7 @@ impl<T: Tokens> Owner<T> {
     }
 
     /// Starts a pass on a task of its own, which takes the reconciler: the
-    /// writer flush, then `reconcile` and `git rev-parse HEAD`
+    /// writer flush, then `reconcile` and `HEAD` resolution
     /// concurrently. `Barrier { running: true }` goes out before the
     /// writer flush, so a vector the flush leaves uncommitted is reported
     /// to the scheduler after the barrier began, and the scheduler drops
@@ -1057,6 +1062,8 @@ impl<T: Tokens> Owner<T> {
             self.writer.clone().expect("opened"),
             model.counter.clone(),
             self.root.clone(),
+            self.git_dir.clone(),
+            self.common_dir.clone(),
         ));
         self.pass = Some(InFlight {
             done,
@@ -1482,17 +1489,19 @@ struct PassDone {
 /// A committed pass and `HEAD`, read alongside it.
 struct Passed {
     reconciled: Reconciled,
-    /// `git rev-parse HEAD`, or why it failed.
+    /// Resolved `HEAD` commit hash, or why it failed.
     head: Result<String, String>,
 }
 
-/// A pass: the writer flush, then `reconcile` and `git rev-parse HEAD`
+/// A pass: the writer flush, then `reconcile` and `HEAD` resolution
 /// concurrently. The reconciler comes back whatever happened.
 async fn run_pass(
     mut reconciler: Reconciler,
     writer: WriterHandle,
     counter: Arc<dyn TokenCounter>,
     root: PathBuf,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
 ) -> PassDone {
     if let Err(e) = writer.flush().await {
         return PassDone {
@@ -1502,7 +1511,7 @@ async fn run_pass(
     }
     let (reconciled, head) = tokio::join!(
         reconciler.reconcile(CHUNKER_FINGERPRINT, counter),
-        git_head(&root),
+        git_head(&root, &git_dir, &common_dir),
     );
     let outcome = reconciled
         .map(|reconciled| Passed { reconciled, head })
@@ -1522,8 +1531,182 @@ fn joined(done: Result<PassDone, tokio::task::JoinError>) -> PassDone {
     }
 }
 
-/// The commit `HEAD` of the worktree at `root` names.
-async fn git_head(root: &Path) -> Result<String, String> {
+/// Outcome of resolving `HEAD` directly from git's on-disk ref files.
+#[derive(Debug, PartialEq, Eq)]
+enum HeadFile {
+    /// Resolved to a 40- or 64-hex commit OID.
+    Commit(String),
+    /// Symbolic ref points to an unborn branch (no loose or packed ref).
+    Unborn,
+    /// Unrecognized or non-files ref backend (e.g. reftable): defer to `git`.
+    Fallback,
+}
+
+/// Maximum number of symbolic ref hops followed before deferring to `git`.
+const MAX_SYMREF_DEPTH: usize = 10;
+
+/// Whether `bytes` is a valid SHA-1 (40 hex) or SHA-256 (64 hex) object id.
+fn is_oid(bytes: &[u8]) -> bool {
+    (bytes.len() == 40 || bytes.len() == 64) && bytes.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Matches git's `is_per_worktree_ref`: pseudorefs without `/` and the
+/// per-worktree ref namespaces live in `git_dir`, while shared refs live in
+/// `common_dir`.
+fn is_per_worktree_ref(ref_name: &str) -> bool {
+    !ref_name.contains('/')
+        || ref_name.starts_with("refs/bisect/")
+        || ref_name.starts_with("refs/worktree/")
+        || ref_name.starts_with("refs/rewritten/")
+}
+
+/// Resolves `HEAD` directly from `<git_dir>/HEAD`, loose refs and
+/// `<common_dir>/packed-refs` without spawning `git`.
+fn read_head_file(git_dir: &Path, common_dir: &Path) -> HeadFile {
+    let mut current_ref = String::from("HEAD");
+    for _ in 0..MAX_SYMREF_DEPTH {
+        if current_ref == "refs/heads/.invalid" {
+            // Reftable stub `HEAD` file.
+            return HeadFile::Fallback;
+        }
+        if current_ref.is_empty()
+            || current_ref.starts_with('/')
+            || current_ref.contains('\0')
+            || current_ref
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return HeadFile::Fallback;
+        }
+
+        let (loose_path, lookup_packed) =
+            if let Some(rest) = current_ref.strip_prefix("main-worktree/") {
+                (common_dir.join(rest), false)
+            } else if is_per_worktree_ref(&current_ref) {
+                (git_dir.join(&current_ref), false)
+            } else {
+                (common_dir.join(&current_ref), true)
+            };
+
+        match fs::read(&loose_path) {
+            Ok(bytes) => {
+                let trimmed = bytes.trim_ascii();
+                if let Some(target) = trimmed.strip_prefix(b"ref:") {
+                    let Ok(next) = std::str::from_utf8(target.trim_ascii()) else {
+                        return HeadFile::Fallback;
+                    };
+                    current_ref = next.to_owned();
+                    continue;
+                }
+                if is_oid(trimmed) {
+                    let oid = std::str::from_utf8(trimmed)
+                        .expect("hex digits are ASCII")
+                        .to_ascii_lowercase();
+                    return HeadFile::Commit(oid);
+                }
+                return HeadFile::Fallback;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if current_ref == "HEAD" {
+                    // A dangling symlink `HEAD` names an unborn branch unless
+                    // the repository uses reftable.
+                    if fs::read_link(&loose_path).is_ok() {
+                        if common_dir.join("reftable").is_dir() {
+                            return HeadFile::Fallback;
+                        }
+                        return HeadFile::Unborn;
+                    }
+                    return HeadFile::Fallback;
+                }
+                if common_dir.join("reftable").is_dir() {
+                    return HeadFile::Fallback;
+                }
+                if lookup_packed {
+                    match lookup_packed_ref(common_dir, current_ref.as_bytes()) {
+                        PackedRef::Found(oid) => return HeadFile::Commit(oid),
+                        PackedRef::Missing => {}
+                        PackedRef::Error => return HeadFile::Fallback,
+                    }
+                }
+                if has_reftable_config(common_dir) {
+                    return HeadFile::Fallback;
+                }
+                return HeadFile::Unborn;
+            }
+            Err(_) => return HeadFile::Fallback,
+        }
+    }
+    HeadFile::Fallback
+}
+
+enum PackedRef {
+    Found(String),
+    Missing,
+    Error,
+}
+
+fn lookup_packed_ref(common_dir: &Path, ref_name: &[u8]) -> PackedRef {
+    let bytes = match fs::read(common_dir.join("packed-refs")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return PackedRef::Missing,
+        Err(_) => return PackedRef::Error,
+    };
+    for raw in bytes.split(|&b| b == b'\n') {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if line.is_empty() || line[0] == b'#' || line[0] == b'^' {
+            continue;
+        }
+        if let Some(space) = line.iter().position(|&b| b == b' ') {
+            let oid = &line[..space];
+            let name = &line[space + 1..];
+            if name == ref_name && is_oid(oid) {
+                let oid = std::str::from_utf8(oid)
+                    .expect("hex digits are ASCII")
+                    .to_ascii_lowercase();
+                return PackedRef::Found(oid);
+            }
+        }
+    }
+    PackedRef::Missing
+}
+
+/// Checks whether `<common_dir>/config` declares `refStorage = reftable`
+/// (only called when a ref is missing from loose and packed refs).
+fn has_reftable_config(common_dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(common_dir.join("config")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let line = line.split(['#', ';']).next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        key.trim().eq_ignore_ascii_case("refstorage")
+            && value.trim().eq_ignore_ascii_case("reftable")
+    })
+}
+
+/// The commit `HEAD` of the worktree at `root` names. Reads `<git_dir>/HEAD`,
+/// loose refs and `<common_dir>/packed-refs` in-process, falling back to
+/// `git rev-parse HEAD` only for non-files ref backends (such as reftable)
+/// or unexpected states.
+async fn git_head(root: &Path, git_dir: &Path, common_dir: &Path) -> Result<String, String> {
+    let git_dir = git_dir.to_path_buf();
+    let common_dir = common_dir.to_path_buf();
+    let resolved = tokio::task::spawn_blocking(move || read_head_file(&git_dir, &common_dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    match resolved {
+        HeadFile::Commit(oid) => Ok(oid),
+        HeadFile::Unborn => Err(format!(
+            "git rev-parse HEAD failed: {} has no commits yet",
+            root.display()
+        )),
+        HeadFile::Fallback => git_head_subprocess(root).await,
+    }
+}
+
+async fn git_head_subprocess(root: &Path) -> Result<String, String> {
     let head = tokio::process::Command::new("git")
         .arg("-C")
         .arg(root)
@@ -1710,21 +1893,30 @@ impl Seed {
 /// The canonical git common dir of the worktree at `root`, which keys its
 /// repository's vector cache.
 fn common_dir(root: &Path) -> Result<PathBuf, String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .map_err(|e| format!("git rev-parse: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git rev-parse --git-common-dir failed in {}: {}",
-            root.display(),
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    match super::discover_worktree(root) {
+        super::WorktreeDiscovery::Found(found) => spelling::canonical(&found.common_dir)
+            .map_err(|e| format!("{}: {e}", found.common_dir.display())),
+        super::WorktreeDiscovery::NotAWorktree => {
+            Err(format!("{} is not a git worktree", root.display()))
+        }
+        super::WorktreeDiscovery::Fallback => {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                .output()
+                .map_err(|e| format!("git rev-parse: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "git rev-parse --git-common-dir failed in {}: {}",
+                    root.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            let dir = OsStr::from_bytes(output.stdout.trim_ascii_end());
+            spelling::canonical(Path::new(dir)).map_err(|e| format!("{}: {e}", dir.display()))
+        }
     }
-    let dir = OsStr::from_bytes(output.stdout.trim_ascii_end());
-    spelling::canonical(Path::new(dir)).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// Removes the file at `path`; one already gone is no error.
@@ -1845,5 +2037,147 @@ impl EmbedService for AneHandle {
             .await
             .map_err(|error| EmbedError::Writer(error.to_string()))?;
         Ok(skipped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[tokio::test]
+    async fn git_head_resolves_loose_packed_detached_unborn_and_linked_worktree() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("mkdir");
+        git(&repo, &["init", "-b", "main"]);
+        let git_dir = repo.join(".git");
+
+        // Unborn branch: no commits yet.
+        assert_eq!(read_head_file(&git_dir, &git_dir), HeadFile::Unborn);
+        assert!(git_head(&repo, &git_dir, &git_dir).await.is_err());
+
+        // Normal branch with a loose ref.
+        fs::write(repo.join("file.rs"), "fn main() {}\n").expect("write");
+        git(&repo, &["add", "file.rs"]);
+        git(&repo, &["commit", "-m", "first"]);
+        let first = git(&repo, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            read_head_file(&git_dir, &git_dir),
+            HeadFile::Commit(first.clone())
+        );
+        assert_eq!(
+            git_head(&repo, &git_dir, &git_dir).await.expect("loose"),
+            first
+        );
+
+        // Packed-refs (prune loose refs and also create a tag to produce peeled `^` lines).
+        git(&repo, &["tag", "-a", "v1", "-m", "tag"]);
+        git(&repo, &["pack-refs", "--all", "--prune"]);
+        assert!(
+            !git_dir.join("refs/heads/main").exists(),
+            "loose ref was pruned into packed-refs"
+        );
+        assert_eq!(
+            read_head_file(&git_dir, &git_dir),
+            HeadFile::Commit(first.clone())
+        );
+        assert_eq!(
+            git_head(&repo, &git_dir, &git_dir).await.expect("packed"),
+            first
+        );
+
+        // Linked worktree on its own branch, plus a second commit on that branch.
+        let linked = tmp.path().join("linked");
+        git(
+            &repo,
+            &["worktree", "add", "-b", "feature", linked.to_str().unwrap()],
+        );
+        fs::write(linked.join("file.rs"), "fn main() { let _ = 1; }\n").expect("write");
+        git(&linked, &["add", "file.rs"]);
+        git(&linked, &["commit", "-m", "second"]);
+        let second = git(&linked, &["rev-parse", "HEAD"]);
+        assert_ne!(first, second);
+        let linked_git_dir = git_dir.join("worktrees/linked");
+        assert_eq!(
+            read_head_file(&linked_git_dir, &git_dir),
+            HeadFile::Commit(second.clone())
+        );
+        assert_eq!(
+            git_head(&linked, &linked_git_dir, &git_dir)
+                .await
+                .expect("linked worktree"),
+            second
+        );
+
+        // Linked worktree with packed refs.
+        git(&linked, &["pack-refs", "--all", "--prune"]);
+        assert_eq!(
+            read_head_file(&linked_git_dir, &git_dir),
+            HeadFile::Commit(second.clone())
+        );
+
+        // Detached HEAD on linked worktree.
+        git(&linked, &["checkout", "--detach", &first]);
+        assert_eq!(
+            read_head_file(&linked_git_dir, &git_dir),
+            HeadFile::Commit(first.clone())
+        );
+        assert_eq!(
+            git_head(&linked, &linked_git_dir, &git_dir)
+                .await
+                .expect("detached"),
+            first
+        );
+    }
+
+    #[test]
+    fn read_head_file_handles_symref_chains_sha256_and_reftable_fallback() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let git_dir = tmp.path().join("git");
+        fs::create_dir_all(git_dir.join("refs/heads")).expect("mkdir");
+        let sha256 = "a".repeat(64);
+        fs::write(git_dir.join("refs/heads/target"), format!("{sha256}\n")).expect("write");
+        fs::write(git_dir.join("refs/heads/alias"), "ref: refs/heads/target\n").expect("write");
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/alias\n").expect("write");
+        assert_eq!(read_head_file(&git_dir, &git_dir), HeadFile::Commit(sha256));
+
+        // Symbolic ref cycle falls back cleanly instead of looping forever.
+        fs::write(git_dir.join("refs/heads/a"), "ref: refs/heads/b\n").expect("write");
+        fs::write(git_dir.join("refs/heads/b"), "ref: refs/heads/a\n").expect("write");
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/a\n").expect("write");
+        assert_eq!(read_head_file(&git_dir, &git_dir), HeadFile::Fallback);
+
+        // Reftable sentinel `refs/heads/.invalid` falls back to `git`.
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/.invalid\n").expect("write");
+        assert_eq!(read_head_file(&git_dir, &git_dir), HeadFile::Fallback);
+
+        // Reftable config extension with missing loose ref falls back to `git`.
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/unpacked\n").expect("write");
+        fs::write(
+            git_dir.join("config"),
+            "[extensions]\n\trefStorage = reftable\n",
+        )
+        .expect("write");
+        assert_eq!(read_head_file(&git_dir, &git_dir), HeadFile::Fallback);
     }
 }

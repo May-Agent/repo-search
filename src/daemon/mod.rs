@@ -811,10 +811,279 @@ fn error_too_large() -> Event {
     }))
 }
 
-/// Resolves a request's worktree path in the connection task — `git
-/// rev-parse` plus canonicalization to the on-disk spelling and metadata,
-/// concurrently per connection and off the registry actor.
+/// A worktree discovered in-process by walking upward from a path.
+pub(crate) struct DiscoveredWorktree {
+    /// Worktree root (on-disk canonical spelling when discovered from a
+    /// canonicalized starting path).
+    pub(crate) toplevel: PathBuf,
+    /// Worktree git directory (`.git` or the `gitdir:` target).
+    pub(crate) git_dir: PathBuf,
+    /// Shared repository git directory (`commondir` target, or `git_dir`).
+    pub(crate) common_dir: PathBuf,
+}
+
+/// Outcome of in-process git worktree discovery.
+pub(crate) enum WorktreeDiscovery {
+    /// Located a valid git worktree.
+    Found(DiscoveredWorktree),
+    /// The path is not inside a git worktree (outside a repo, bare repo,
+    /// inside `.git`, nonexistent, or invalid `.git` entry).
+    NotAWorktree,
+    /// Git environment overrides (`GIT_DIR`, etc.) are set; defer to `git`.
+    Fallback,
+}
+
+/// Whether git repository discovery environment overrides are present.
+fn has_git_env_overrides() -> bool {
+    const VARS: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    ];
+    VARS.iter().any(|var| std::env::var_os(var).is_some())
+}
+
+/// Discovers the git worktree containing `start` without spawning `git`.
+pub(crate) fn discover_worktree(start: &Path) -> WorktreeDiscovery {
+    if has_git_env_overrides() {
+        return WorktreeDiscovery::Fallback;
+    }
+    let Ok(canonical) = spelling::canonical(start) else {
+        return WorktreeDiscovery::NotAWorktree;
+    };
+    discover_worktree_canonical(&canonical)
+}
+
+/// Discovers the git worktree containing an already-canonicalized path.
+fn discover_worktree_canonical(start: &Path) -> WorktreeDiscovery {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(meta) = std::fs::metadata(start) else {
+        return WorktreeDiscovery::NotAWorktree;
+    };
+    if !meta.is_dir() {
+        return WorktreeDiscovery::NotAWorktree;
+    }
+    let start_dev = meta.dev();
+    let mut cur = start;
+    loop {
+        let dot_git = cur.join(".git");
+        match std::fs::metadata(&dot_git) {
+            Ok(dot_meta) if dot_meta.is_dir() => {
+                if !is_git_dir(&dot_git) {
+                    return WorktreeDiscovery::NotAWorktree;
+                }
+                let Ok(common_dir) = resolve_common_dir(&dot_git) else {
+                    return WorktreeDiscovery::NotAWorktree;
+                };
+                return WorktreeDiscovery::Found(DiscoveredWorktree {
+                    toplevel: cur.to_path_buf(),
+                    git_dir: dot_git,
+                    common_dir,
+                });
+            }
+            Ok(dot_meta) if dot_meta.is_file() => {
+                let Some(git_dir) = read_gitfile(cur, &dot_git) else {
+                    return WorktreeDiscovery::NotAWorktree;
+                };
+                if !is_git_dir(&git_dir) {
+                    return WorktreeDiscovery::NotAWorktree;
+                }
+                let Ok(common_dir) = resolve_common_dir(&git_dir) else {
+                    return WorktreeDiscovery::NotAWorktree;
+                };
+                return WorktreeDiscovery::Found(DiscoveredWorktree {
+                    toplevel: cur.to_path_buf(),
+                    git_dir,
+                    common_dir,
+                });
+            }
+            Ok(_) => return WorktreeDiscovery::NotAWorktree,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A broken `.git` symlink stops discovery just like git does.
+                if std::fs::symlink_metadata(&dot_git).is_ok() {
+                    return WorktreeDiscovery::NotAWorktree;
+                }
+            }
+            Err(_) => return WorktreeDiscovery::NotAWorktree,
+        }
+
+        // No `.git` entry here: if `cur` itself is a git directory (inside
+        // `.git` or a bare repository), stop — not inside a worktree.
+        if is_git_dir(cur) {
+            return WorktreeDiscovery::NotAWorktree;
+        }
+
+        let Some(parent) = cur.parent() else {
+            return WorktreeDiscovery::NotAWorktree;
+        };
+        if parent == cur {
+            return WorktreeDiscovery::NotAWorktree;
+        }
+        match std::fs::metadata(parent) {
+            Ok(parent_meta) if parent_meta.dev() == start_dev => cur = parent,
+            _ => return WorktreeDiscovery::NotAWorktree,
+        }
+    }
+}
+
+/// Checks whether `dir` looks like a git directory (`HEAD` plus `objects/`
+/// and `refs/` or `reftable/`, either directly or via `commondir`).
+fn is_git_dir(dir: &Path) -> bool {
+    // `HEAD` may be a regular file or a symbolic link (including a dangling
+    // symlink for an unborn branch), never a directory.
+    if !std::fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| !m.is_dir()) {
+        return false;
+    }
+    let has_store = |root: &Path| {
+        root.join("objects").is_dir()
+            && (root.join("refs").is_dir() || root.join("reftable").is_dir())
+    };
+    if has_store(dir) {
+        return true;
+    }
+    matches!(read_commondir(dir), Ok(Some(common)) if has_store(&common))
+}
+
+/// Parses a `.git` file (`gitdir: <path>`) relative to `base`.
+fn read_gitfile(base: &Path, path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = std::fs::read(path).ok()?;
+    let rest = bytes.strip_prefix(b"gitdir:")?;
+    let rest = trim_leading_hspace(trim_trailing_line_end(rest));
+    if rest.is_empty() {
+        return None;
+    }
+    let target = Path::new(OsStr::from_bytes(rest));
+    Some(if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base.join(target)
+    })
+}
+
+/// Reads `<git_dir>/commondir` if present, resolving a relative path against
+/// `git_dir`.
+fn read_commondir(git_dir: &Path) -> io::Result<Option<PathBuf>> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = match std::fs::read(git_dir.join("commondir")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let trimmed = trim_trailing_line_end(&bytes);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let target = Path::new(OsStr::from_bytes(trimmed));
+    Ok(Some(if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        git_dir.join(target)
+    }))
+}
+
+fn resolve_common_dir(git_dir: &Path) -> io::Result<PathBuf> {
+    Ok(read_commondir(git_dir)?.unwrap_or_else(|| git_dir.to_path_buf()))
+}
+
+fn trim_leading_hspace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = bytes.split_first() {
+        if b == b' ' || b == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn trim_trailing_line_end(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = bytes.split_last() {
+        if b == b'\n' || b == b'\r' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+enum InProcessResolve {
+    Resolved(registry::ResolvedWorktree),
+    Error(GetError),
+    Fallback,
+}
+
+fn resolve_worktree_in_process(worktree: &Path) -> InProcessResolve {
+    use std::os::unix::fs::MetadataExt;
+
+    if has_git_env_overrides() {
+        return InProcessResolve::Fallback;
+    }
+    let Ok(requested) = spelling::canonical(worktree) else {
+        return InProcessResolve::Error(GetError::NotAWorktree(worktree.to_path_buf()));
+    };
+    let found = match discover_worktree_canonical(&requested) {
+        WorktreeDiscovery::Found(found) => found,
+        WorktreeDiscovery::NotAWorktree => {
+            return InProcessResolve::Error(GetError::NotAWorktree(worktree.to_path_buf()));
+        }
+        WorktreeDiscovery::Fallback => return InProcessResolve::Fallback,
+    };
+    // `found.toplevel` is an ancestor of (usually equal to) `requested`,
+    // which is already canonicalized to its on-disk spelling.
+    let toplevel = found.toplevel;
+    let git_dir = match spelling::canonical(&found.git_dir) {
+        Ok(path) => path,
+        Err(e) => return InProcessResolve::Error(GetError::Internal(e.to_string())),
+    };
+    let common_dir = if found.common_dir == found.git_dir {
+        git_dir.clone()
+    } else {
+        match spelling::canonical(&found.common_dir) {
+            Ok(path) => path,
+            Err(e) => return InProcessResolve::Error(GetError::Internal(e.to_string())),
+        }
+    };
+    let meta = match std::fs::metadata(&toplevel) {
+        Ok(meta) => meta,
+        Err(e) => return InProcessResolve::Error(GetError::Internal(e.to_string())),
+    };
+    InProcessResolve::Resolved(registry::ResolvedWorktree {
+        requested,
+        toplevel,
+        common_dir,
+        git_dir,
+        root_id: (meta.dev(), meta.ino()),
+    })
+}
+
+/// Resolves a request's worktree path in the connection task — in-process
+/// `.git` discovery plus canonicalization to the on-disk spelling and
+/// metadata, concurrently per connection and off the registry actor. Falls
+/// back to `git rev-parse` only when git environment overrides are set.
 async fn resolve_worktree(worktree: &Path) -> Result<registry::ResolvedWorktree, GetError> {
+    let owned = worktree.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || resolve_worktree_in_process(&owned))
+        .await
+        .map_err(|e| GetError::Internal(e.to_string()))?;
+    match result {
+        InProcessResolve::Resolved(resolved) => Ok(resolved),
+        InProcessResolve::Error(err) => Err(err),
+        InProcessResolve::Fallback => resolve_worktree_git(worktree).await,
+    }
+}
+
+/// Subprocess fallback for [`resolve_worktree`] when git environment
+/// overrides (`GIT_DIR`, etc.) are set.
+async fn resolve_worktree_git(worktree: &Path) -> Result<registry::ResolvedWorktree, GetError> {
     let output = tokio::process::Command::new("git")
         .arg("-C")
         .arg(worktree)
@@ -1003,4 +1272,116 @@ async fn read_frame(
 async fn send_final(framed: &mut protocol::Connection, kind: ErrorKind, message: String) {
     let event = Event::Final(Final::Error(ErrorReport { kind, message }));
     let _ = framed.send(line(&event)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        git(dir, &["init", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "hello\n").expect("write");
+        git(dir, &["add", "a.txt"]);
+        git(dir, &["commit", "-m", "initial"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_worktree_matches_git_across_layouts() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let main_repo = tmp.path().join("main");
+        init_repo(&main_repo);
+        let sub = main_repo.join("src/nested");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+
+        // Linked worktree
+        let linked = tmp.path().join("linked");
+        git(
+            &main_repo,
+            &["worktree", "add", "-b", "wt", linked.to_str().unwrap()],
+        );
+        let linked_sub = linked.join("deep/dir");
+        std::fs::create_dir_all(&linked_sub).expect("mkdir linked sub");
+
+        // Symlink pointing to subdir inside main repo
+        let sym = tmp.path().join("sym-sub");
+        std::os::unix::fs::symlink(&sub, &sym).expect("symlink");
+
+        // Compare in-process resolution with git subprocess for all valid paths.
+        for path in [&main_repo, &sub, &linked, &linked_sub, &sym] {
+            let in_proc = match resolve_worktree_in_process(path) {
+                InProcessResolve::Resolved(r) => r,
+                InProcessResolve::Error(e) => panic!("failed for {}: {e}", path.display()),
+                InProcessResolve::Fallback => panic!("unexpected fallback for {}", path.display()),
+            };
+            let from_git = resolve_worktree_git(path)
+                .await
+                .expect("git rev-parse succeeds");
+            assert_eq!(in_proc.requested, from_git.requested, "{}", path.display());
+            assert_eq!(in_proc.toplevel, from_git.toplevel, "{}", path.display());
+            assert_eq!(in_proc.git_dir, from_git.git_dir, "{}", path.display());
+            assert_eq!(
+                in_proc.common_dir,
+                from_git.common_dir,
+                "{}",
+                path.display()
+            );
+            assert_eq!(in_proc.root_id, from_git.root_id, "{}", path.display());
+        }
+
+        // Bare repo, inside .git, inside .git/objects, outside repo, broken .git file
+        let bare = tmp.path().join("bare.git");
+        std::fs::create_dir_all(&bare).expect("mkdir bare");
+        git(&bare, &["init", "--bare"]);
+
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let broken = main_repo.join("broken");
+        std::fs::create_dir_all(&broken).expect("mkdir broken");
+        std::fs::write(broken.join(".git"), "gitdir: /nonexistent/path\n").expect("write .git");
+
+        let dot_git = main_repo.join(".git");
+        let dot_git_objects = dot_git.join("objects");
+        let regular_file = main_repo.join("a.txt");
+        let missing = tmp.path().join("does-not-exist");
+
+        for invalid in [
+            &bare,
+            &dot_git,
+            &dot_git_objects,
+            &outside,
+            &broken,
+            &regular_file,
+            &missing,
+        ] {
+            assert!(
+                matches!(
+                    resolve_worktree_in_process(invalid),
+                    InProcessResolve::Error(GetError::NotAWorktree(_))
+                ),
+                "expected NotAWorktree for {}",
+                invalid.display()
+            );
+        }
+    }
 }
