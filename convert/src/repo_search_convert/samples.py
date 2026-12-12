@@ -2,7 +2,7 @@
 
 Four documents per bucket, each `title: <file name> | text: <window>` where the window
 is a prefix of the document's token stream cut at a target length. Targets spread
-evenly across (L/2, L] — (1, 128] for the smallest bucket. Source text is this
+evenly across (L/2, L] — (1, 32] for the smallest bucket. Source text is this
 package's own committed Python, so the sample is reproducible without a fixture file.
 """
 
