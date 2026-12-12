@@ -75,7 +75,7 @@ enum Request {
     Settle {
         missing: Vec<ContentHash>,
         high_water: u64,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<[bool; 2]>,
     },
     Lacking {
         hashes: Vec<ContentHash>,
@@ -140,7 +140,8 @@ impl Vectors {
     /// Brings the indexes in step with the cache: loads the vectors of
     /// fresh hashes and those stored since the last sync, and starts over
     /// once the cache has doubled since the calibration, so that a
-    /// calibration from short chunks does not stick. Returns what it read.
+    /// calibration from short chunks does not stick. Returns what it read and
+    /// whether each side (`[Code, Docs]`) holds at least one loaded vector.
     ///
     /// A sync cut short by a dropped future leaves the books consistent; the
     /// next one finishes the work.
@@ -148,10 +149,10 @@ impl Vectors {
         &self,
         cache: &VectorCache,
         model: &str,
-    ) -> Result<VectorReads, Error<E>> {
+    ) -> Result<(VectorReads, [bool; 2]), Error<E>> {
         let mut reads = VectorReads::default();
         let Some(info) = cache.model(model).await? else {
-            return Ok(reads);
+            return Ok((reads, [false, false]));
         };
         let plan: Plan = self
             .ask(|reply| Request::Plan {
@@ -191,13 +192,14 @@ impl Vectors {
             )
             .await?;
         }
-        self.ask(|reply| Request::Settle {
-            missing,
-            high_water: info.next_slot,
-            reply,
-        })
-        .await?;
-        Ok(reads)
+        let has_vectors = self
+            .ask(|reply| Request::Settle {
+                missing,
+                high_water: info.next_slot,
+                reply,
+            })
+            .await?;
+        Ok((reads, has_vectors))
     }
 
     /// Adds vectors, given as `(hash, slot)`, to the index of every side
@@ -329,7 +331,15 @@ impl State {
                     }
                 }
                 self.high_water = Some(self.high_water.map_or(high_water, |h| h.max(high_water)));
-                let _ = reply.send(());
+                let has_vectors = self
+                    .indexes
+                    .try_read()
+                    .expect("actor is sole writer")
+                    .as_ref()
+                    .map_or([false, false], |indexes| {
+                        [!indexes[0].is_empty(), !indexes[1].is_empty()]
+                    });
+                let _ = reply.send(has_vectors);
             }
             Request::Lacking { hashes, reply } => {
                 let lacking = hashes

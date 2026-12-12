@@ -57,8 +57,9 @@ pub struct ChunkFilter {
     /// When set, only chunks of exactly these worktree-relative paths.
     pub paths: Option<Vec<String>>,
     /// When non-empty, only chunks in files with one of these extensions:
-    /// what the `--lang` filters select, matched by SQLite `LIKE` on the path
-    /// (ASCII case-insensitive, as [`Language::of_path`](crate::chunk::Language::of_path)).
+    /// what the `--lang` filters select, matched ASCII case-insensitively
+    /// against each chunk's indexed extension (as
+    /// [`Language::of_path`](crate::chunk::Language::of_path)).
     pub extensions: Vec<&'static str>,
     /// When non-empty, only chunks whose kind, or one of whose members' kinds,
     /// is listed.
@@ -119,7 +120,14 @@ impl ChunkFilter {
             docs: self.side == Side::Docs,
             doc_kind: DOC_KIND,
             paths: self.paths.as_deref().map(json),
-            extensions: (!self.extensions.is_empty()).then(|| json(&self.extensions)),
+            extensions: (!self.extensions.is_empty()).then(|| {
+                let lower: Vec<String> = self
+                    .extensions
+                    .iter()
+                    .map(|ext| ext.to_ascii_lowercase())
+                    .collect();
+                json(&lower)
+            }),
             kinds: (!self.kinds.is_empty()).then(|| json(self.kinds.as_slice())),
             symbol: self.symbol.clone(),
         }
@@ -164,16 +172,141 @@ pub struct ChunkRow {
 
 /// Lazily prepared statements for retrieval queries, kept alive for the
 /// lifetime of the index actor's connection.
+///
+/// Side-split pairs are indexed by `usize::from(docs)` (`0` code, `1` docs) so
+/// every query binds a direct `c.kind <> :doc_kind` or `c.kind = :doc_kind`
+/// predicate instead of a planner-opaque `CASE`.
 #[derive(Default)]
 pub(super) struct QueryStmts<'conn> {
-    bm25: Option<Statement<'conn>>,
-    by_hashes: Option<Statement<'conn>>,
+    bm25: [Option<Statement<'conn>>; 2],
+    by_hashes: [Option<Statement<'conn>>; 2],
     chunks: Option<Statement<'conn>>,
     chunk_members: Option<Statement<'conn>>,
-    hashes_matching: Option<Statement<'conn>>,
+    hashes_by_path: [Option<Statement<'conn>>; 2],
+    hashes_by_kind_ext: [Option<Statement<'conn>>; 2],
+    hashes_by_kind: [Option<Statement<'conn>>; 2],
+    hashes_by_ext: [Option<Statement<'conn>>; 2],
+    hashes_by_symbol: [Option<Statement<'conn>>; 2],
+    hashes_by_side: [Option<Statement<'conn>>; 2],
     matching: Option<Statement<'conn>>,
     kinds: Option<Statement<'conn>>,
 }
+
+const BM25_SQL: [&str; 2] = [
+    concat!(
+        include_str!("bm25_head.sql"),
+        include_str!("side_code.sql"),
+        include_str!("filter.sql"),
+        include_str!("bm25_tail.sql"),
+    ),
+    concat!(
+        include_str!("bm25_head.sql"),
+        include_str!("side_docs.sql"),
+        include_str!("filter.sql"),
+        include_str!("bm25_tail.sql"),
+    ),
+];
+
+const BY_HASHES_SQL: [&str; 2] = [
+    concat!(
+        include_str!("by_hash_head.sql"),
+        include_str!("side_code.sql"),
+        include_str!("filter.sql"),
+        include_str!("by_hash_tail.sql"),
+    ),
+    concat!(
+        include_str!("by_hash_head.sql"),
+        include_str!("side_docs.sql"),
+        include_str!("filter.sql"),
+        include_str!("by_hash_tail.sql"),
+    ),
+];
+
+const HASHES_BY_PATH_SQL: [&str; 2] = [
+    concat!(
+        include_str!("hashes_path_head.sql"),
+        include_str!("side_code.sql"),
+        include_str!("hashes_path_tail.sql"),
+    ),
+    concat!(
+        include_str!("hashes_path_head.sql"),
+        include_str!("side_docs.sql"),
+        include_str!("hashes_path_tail.sql"),
+    ),
+];
+
+const HASHES_BY_KIND_EXT_SQL: [&str; 2] = [
+    concat!(
+        include_str!("hashes_kind_ext_chunks.sql"),
+        include_str!("side_code.sql"),
+        include_str!("filter_symbol.sql"),
+        include_str!("hashes_kind_ext_members.sql"),
+        include_str!("side_code.sql"),
+        include_str!("filter_symbol.sql"),
+    ),
+    concat!(
+        include_str!("hashes_kind_ext_chunks.sql"),
+        include_str!("side_docs.sql"),
+        include_str!("filter_symbol.sql"),
+        include_str!("hashes_kind_ext_members.sql"),
+        include_str!("side_docs.sql"),
+        include_str!("filter_symbol.sql"),
+    ),
+];
+
+const HASHES_BY_KIND_SQL: [&str; 2] = [
+    concat!(
+        include_str!("hashes_kind_chunks.sql"),
+        include_str!("side_code.sql"),
+        include_str!("filter_symbol.sql"),
+        include_str!("hashes_kind_members.sql"),
+        include_str!("side_code.sql"),
+        include_str!("filter_symbol.sql"),
+    ),
+    concat!(
+        include_str!("hashes_kind_chunks.sql"),
+        include_str!("side_docs.sql"),
+        include_str!("filter_symbol.sql"),
+        include_str!("hashes_kind_members.sql"),
+        include_str!("side_docs.sql"),
+        include_str!("filter_symbol.sql"),
+    ),
+];
+
+const HASHES_BY_EXT_SQL: [&str; 2] = [
+    concat!(
+        include_str!("hashes_ext_head.sql"),
+        include_str!("side_code.sql"),
+        include_str!("filter_symbol.sql"),
+    ),
+    concat!(
+        include_str!("hashes_ext_head.sql"),
+        include_str!("side_docs.sql"),
+        include_str!("filter_symbol.sql"),
+    ),
+];
+
+const HASHES_BY_SYMBOL_SQL: [&str; 2] = [
+    concat!(
+        include_str!("hashes_symbol_head.sql"),
+        include_str!("side_code.sql"),
+    ),
+    concat!(
+        include_str!("hashes_symbol_head.sql"),
+        include_str!("side_docs.sql"),
+    ),
+];
+
+const HASHES_BY_SIDE_SQL: [&str; 2] = [
+    concat!(
+        include_str!("hashes_head.sql"),
+        include_str!("side_code.sql")
+    ),
+    concat!(
+        include_str!("hashes_head.sql"),
+        include_str!("side_docs.sql")
+    ),
+];
 
 /// BM25 order, best first, of the chunks matching the FTS5 `query`.
 pub(super) fn bm25<'conn>(
@@ -208,19 +341,12 @@ fn bm25_scored_with_params<'conn>(
     p: &FilterParams,
     limit: u32,
 ) -> Result<Vec<(ChunkId, f64)>, Error> {
-    let stmt = cached_stmt(
-        &mut stmts.bm25,
-        conn,
-        concat!(
-            include_str!("bm25_head.sql"),
-            include_str!("filter.sql"),
-            include_str!("bm25_tail.sql"),
-        ),
-    )?;
+    let slot = usize::from(p.docs);
+    let stmt = cached_stmt(&mut stmts.bm25[slot], conn, BM25_SQL[slot])?;
     let ids = stmt
         .query_map(
             named_params! {
-                ":query": query, ":limit": limit, ":docs": p.docs, ":doc_kind": p.doc_kind,
+                ":query": query, ":limit": limit, ":doc_kind": p.doc_kind,
                 ":paths": p.paths, ":extensions": p.extensions, ":kinds": p.kinds,
                 ":symbol": p.symbol,
             },
@@ -243,18 +369,11 @@ pub(super) fn by_hashes<'conn>(
         return Ok(Vec::new());
     }
     let hashes_param = hashes_json(hashes);
-    let stmt = cached_stmt(
-        &mut stmts.by_hashes,
-        conn,
-        concat!(
-            include_str!("by_hash_head.sql"),
-            include_str!("filter.sql"),
-            include_str!("by_hash_tail.sql"),
-        ),
-    )?;
+    let slot = usize::from(p.docs);
+    let stmt = cached_stmt(&mut stmts.by_hashes[slot], conn, BY_HASHES_SQL[slot])?;
     let mut grouped: HashMap<ContentHash, Vec<ChunkId>> = HashMap::with_capacity(hashes.len());
     let mut rows = stmt.query(named_params! {
-        ":hashes": hashes_param, ":docs": p.docs, ":doc_kind": p.doc_kind,
+        ":hashes": hashes_param, ":doc_kind": p.doc_kind,
         ":paths": p.paths, ":extensions": p.extensions, ":kinds": p.kinds,
         ":symbol": p.symbol,
     })?;
@@ -377,25 +496,92 @@ pub(super) fn chunks_with<'conn>(
 
 /// The distinct content hashes of the chunks passing `filter`: the rows a
 /// vector scan may return.
+///
+/// Dispatches to a prepared statement specialized on which filter predicates
+/// are active so SQLite chooses B-tree index seeks (`chunks_by_path`,
+/// `chunks_by_kind_ext_hash`, `chunks_by_ext_kind_hash`,
+/// `chunk_members_by_kind`, `chunk_members_by_symbol`) instead of scanning
+/// `chunks` whole.
 pub(super) fn hashes_matching<'conn>(
     conn: &'conn Connection,
     stmts: &mut QueryStmts<'conn>,
     p: &FilterParams,
 ) -> Result<Vec<ContentHash>, Error> {
-    let stmt = cached_stmt(
-        &mut stmts.hashes_matching,
-        conn,
-        concat!(include_str!("hashes_head.sql"), include_str!("filter.sql")),
-    )?;
-    let hashes = stmt
-        .query_map(
+    let slot = usize::from(p.docs);
+    let hashes = if p.paths.is_some() {
+        let stmt = cached_stmt(
+            &mut stmts.hashes_by_path[slot],
+            conn,
+            HASHES_BY_PATH_SQL[slot],
+        )?;
+        stmt.query_map(
             named_params! {
-                ":docs": p.docs, ":doc_kind": p.doc_kind, ":paths": p.paths,
+                ":paths": p.paths, ":doc_kind": p.doc_kind,
                 ":extensions": p.extensions, ":kinds": p.kinds, ":symbol": p.symbol,
             },
             |row| row.get(0),
         )?
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, _>>()?
+    } else if p.kinds.is_some() && p.extensions.is_some() {
+        let stmt = cached_stmt(
+            &mut stmts.hashes_by_kind_ext[slot],
+            conn,
+            HASHES_BY_KIND_EXT_SQL[slot],
+        )?;
+        stmt.query_map(
+            named_params! {
+                ":kinds": p.kinds, ":extensions": p.extensions,
+                ":doc_kind": p.doc_kind, ":symbol": p.symbol,
+            },
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?
+    } else if p.kinds.is_some() {
+        let stmt = cached_stmt(
+            &mut stmts.hashes_by_kind[slot],
+            conn,
+            HASHES_BY_KIND_SQL[slot],
+        )?;
+        stmt.query_map(
+            named_params! {
+                ":kinds": p.kinds, ":doc_kind": p.doc_kind, ":symbol": p.symbol,
+            },
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?
+    } else if p.extensions.is_some() {
+        let stmt = cached_stmt(
+            &mut stmts.hashes_by_ext[slot],
+            conn,
+            HASHES_BY_EXT_SQL[slot],
+        )?;
+        stmt.query_map(
+            named_params! {
+                ":extensions": p.extensions, ":doc_kind": p.doc_kind, ":symbol": p.symbol,
+            },
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?
+    } else if p.symbol.is_some() {
+        let stmt = cached_stmt(
+            &mut stmts.hashes_by_symbol[slot],
+            conn,
+            HASHES_BY_SYMBOL_SQL[slot],
+        )?;
+        stmt.query_map(
+            named_params! { ":symbol": p.symbol, ":doc_kind": p.doc_kind },
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?
+    } else {
+        let stmt = cached_stmt(
+            &mut stmts.hashes_by_side[slot],
+            conn,
+            HASHES_BY_SIDE_SQL[slot],
+        )?;
+        stmt.query_map(named_params! { ":doc_kind": p.doc_kind }, |row| row.get(0))?
+            .collect::<Result<_, _>>()?
+    };
     Ok(hashes)
 }
 
@@ -435,4 +621,147 @@ pub(super) fn kinds<'conn>(
         .query_map([], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     Ok(kinds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_memory_index() -> Connection {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(include_str!("index.sql"))
+            .expect("schema loads");
+        conn
+    }
+
+    fn plan(conn: &Connection, sql: &str, params: &[(&str, &dyn rusqlite::ToSql)]) -> Vec<String> {
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&explain).expect("explain prepares");
+        stmt.query_map(params, |row| row.get::<_, String>(3))
+            .expect("explain runs")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("explain rows")
+    }
+
+    #[test]
+    fn hashes_matching_plans_use_indexes_instead_of_full_table_scan() {
+        let conn = open_memory_index();
+        let kinds = "[\"function_item\"]";
+        let exts = "[\"rs\"]";
+        let doc_exts = "[\"md\"]";
+        let paths = "[\"src/lib.rs\"]";
+        let no_symbol: Option<&str> = None;
+
+        // --lang rust --kind fn (code side): both branches must seek indexes.
+        let kind_ext = plan(
+            &conn,
+            HASHES_BY_KIND_EXT_SQL[0],
+            named_params! {
+                ":kinds": kinds, ":extensions": exts, ":doc_kind": DOC_KIND, ":symbol": no_symbol,
+            },
+        );
+        assert!(
+            kind_ext
+                .iter()
+                .any(|line| line.contains("SEARCH c USING COVERING INDEX chunks_by_")),
+            "expected covering index seek on chunks: {kind_ext:#?}"
+        );
+        assert!(
+            kind_ext
+                .iter()
+                .any(|line| line.contains("SEARCH m USING COVERING INDEX chunk_members_by_kind")),
+            "expected chunk_members_by_kind seek: {kind_ext:#?}"
+        );
+        assert!(
+            !kind_ext.iter().any(|line| line.contains("SCAN c")),
+            "must not full-scan chunks: {kind_ext:#?}"
+        );
+
+        // --kind fn (code side): both branches seek indexes.
+        let by_kind = plan(
+            &conn,
+            HASHES_BY_KIND_SQL[0],
+            named_params! {
+                ":kinds": kinds, ":doc_kind": DOC_KIND, ":symbol": no_symbol,
+            },
+        );
+        assert!(
+            by_kind
+                .iter()
+                .any(|line| line.contains("SEARCH c USING COVERING INDEX chunks_by_kind_ext_hash")),
+            "expected chunks_by_kind_ext_hash seek: {by_kind:#?}"
+        );
+        assert!(
+            by_kind
+                .iter()
+                .any(|line| line.contains("SEARCH m USING COVERING INDEX chunk_members_by_kind")),
+            "expected chunk_members_by_kind seek: {by_kind:#?}"
+        );
+        assert!(
+            !by_kind.iter().any(|line| line.contains("SCAN c")),
+            "must not full-scan chunks: {by_kind:#?}"
+        );
+
+        // --lang rust (code side): covering index seek on ext, kind, content_hash.
+        let by_ext_code = plan(
+            &conn,
+            HASHES_BY_EXT_SQL[0],
+            named_params! {
+                ":extensions": exts, ":doc_kind": DOC_KIND, ":symbol": no_symbol,
+            },
+        );
+        assert!(
+            by_ext_code
+                .iter()
+                .any(|line| line.contains("SEARCH c USING COVERING INDEX chunks_by_ext_kind_hash")),
+            "expected chunks_by_ext_kind_hash seek: {by_ext_code:#?}"
+        );
+
+        // --lang markdown (docs side): covering index seek on kind, ext, content_hash
+        // or ext, kind, content_hash.
+        let by_ext_docs = plan(
+            &conn,
+            HASHES_BY_EXT_SQL[1],
+            named_params! {
+                ":extensions": doc_exts, ":doc_kind": DOC_KIND, ":symbol": no_symbol,
+            },
+        );
+        assert!(
+            by_ext_docs
+                .iter()
+                .any(|line| line.contains("SEARCH c USING COVERING INDEX chunks_by_")),
+            "expected covering index seek for docs ext: {by_ext_docs:#?}"
+        );
+
+        // --path ...: seeks chunks_by_path.
+        let no_ext: Option<&str> = None;
+        let no_kinds: Option<&str> = None;
+        let by_path = plan(
+            &conn,
+            HASHES_BY_PATH_SQL[0],
+            named_params! {
+                ":paths": paths, ":doc_kind": DOC_KIND, ":extensions": no_ext,
+                ":kinds": no_kinds, ":symbol": no_symbol,
+            },
+        );
+        assert!(
+            by_path
+                .iter()
+                .any(|line| line.contains("SEARCH c USING INDEX chunks_by_path")),
+            "expected chunks_by_path seek: {by_path:#?}"
+        );
+
+        // Unrestricted docs side: seeks chunks_by_kind_ext_hash on kind = :doc_kind.
+        let docs_side = plan(
+            &conn,
+            HASHES_BY_SIDE_SQL[1],
+            named_params! { ":doc_kind": DOC_KIND },
+        );
+        assert!(
+            docs_side
+                .iter()
+                .any(|line| line.contains("SEARCH c USING COVERING INDEX chunks_by_kind_ext_hash")),
+            "expected covering index seek for docs side: {docs_side:#?}"
+        );
+    }
 }

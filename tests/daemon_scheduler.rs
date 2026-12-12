@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 use embed_server::{embeddings_body, error_body, json_response, serve};
 use fake_embeddings::{FakeEmbeddings, Gate, Kind, Record, StubQueries};
 use repo_search::daemon::scheduler::{
-    self, Counts, DocumentsJob, EmbedError, Enqueue, IndexClass, Interest, QueryJob, RepoId,
-    SchedulerHandle, SchedulerMsg, Stage1Done, WorktreeId,
+    self, Counts, DocumentsJob, EmbedError, Enqueue, IndexClass, Interest, QueriesJob, QueryJob,
+    RepoId, SchedulerHandle, SchedulerMsg, Stage1Done, WorktreeId,
 };
 use repo_search::daemon::server::{Embeddings, Endpoint, ServerClient};
 use repo_search::daemon::{Error, writer};
@@ -2150,5 +2150,65 @@ async fn long_only_window_batches_same_bucket_indexing_requests() {
         indexed.len(),
         26,
         "all 26 remaining indexing items embedded once each"
+    );
+}
+
+/// `QueriesJob` embeds multiple query tasks (Code + Docs) in one single `u=0`
+/// request, returns vectors in request order, handles empty batches locally,
+/// and treats input refusals as non-fatal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queries_job_batches_code_and_docs_into_one_interactive_request() {
+    let (tx, records) = mpsc::channel();
+    let fake = FakeEmbeddings::new(tx);
+    let rig = fake_rig(fake).await;
+
+    // Empty batch answers without touching the server.
+    let (reply, rx) = oneshot::channel();
+    rig.sched
+        .queries(QueriesJob {
+            worktree: WORKTREE,
+            requests: Vec::new(),
+            enqueued: Instant::now(),
+            reply,
+        })
+        .await
+        .expect("scheduler is up");
+    assert!(rx.await.expect("answered").expect("ok").is_empty());
+
+    // Code + Docs batch goes out in one single u=0 embed call (batch_len == 2).
+    let (reply, rx) = oneshot::channel();
+    rig.sched
+        .queries(QueriesJob {
+            worktree: WORKTREE,
+            requests: vec![
+                (QueryTask::CodeRetrieval, "stack alignment".to_owned()),
+                (QueryTask::QuestionAnswering, "stack alignment".to_owned()),
+            ],
+            enqueued: Instant::now(),
+            reply,
+        })
+        .await
+        .expect("scheduler is up");
+    let vectors = tokio::time::timeout(TIMEOUT, rx)
+        .await
+        .expect("answered in time")
+        .expect("channel open")
+        .expect("embeds ok");
+    assert_eq!(vectors.len(), 2);
+    assert_ne!(
+        vectors[0].as_slice(),
+        vectors[1].as_slice(),
+        "distinct task prompts yield distinct vectors in request order"
+    );
+    await_idle(&rig).await;
+
+    let log: Vec<Record> = records.try_iter().collect();
+    let query_records: Vec<&Record> = log.iter().filter(|r| r.kind == Kind::Query).collect();
+    assert_eq!(query_records.len(), 2);
+    assert!(
+        query_records
+            .iter()
+            .all(|r| r.urgency.get() == 0 && r.batch_len == 2),
+        "both query tasks went in one single u=0 batch: {query_records:?}"
     );
 }

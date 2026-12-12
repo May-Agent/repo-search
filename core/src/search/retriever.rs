@@ -10,6 +10,7 @@ use std::thread;
 
 use tokio::sync::oneshot;
 
+use crate::chunk::Language;
 use crate::qos::{QosClass, set_current_thread};
 use crate::reconcile::{PendingChunk, Presence};
 use crate::store::{
@@ -180,38 +181,66 @@ impl<S: EmbedService> Retriever<S> {
         let files = files?;
         let kinds = kinds?;
         let scope = Scope::resolve(&request.filters, &files, &kinds)?;
-        // The barrier counted the docs rows of the request's scope.
-        let docs_present = reconciliation.doc_chunks > 0;
-        let filters = [scope.code, scope.docs.filter(|_| docs_present)];
+        // The barrier counted the rows of each side in the request's scope, and
+        // a `--path` filter whose matched files all belong to the other side
+        // leaves this side empty too.
+        let code_present = reconciliation.chunks_total > reconciliation.doc_chunks
+            && scope.code.as_ref().is_some_and(|f| {
+                f.paths.as_ref().is_none_or(|paths| {
+                    paths
+                        .iter()
+                        .any(|p| !Language::of_path(Path::new(p)).is_some_and(Language::is_doc))
+                })
+            });
+        let docs_present = reconciliation.doc_chunks > 0
+            && scope.docs.as_ref().is_some_and(|f| {
+                f.paths.as_ref().is_none_or(|paths| {
+                    paths
+                        .iter()
+                        .any(|p| Language::of_path(Path::new(p)).is_some_and(Language::is_doc))
+                })
+            });
+        let filters = [
+            scope.code.filter(|_| code_present),
+            scope.docs.filter(|_| docs_present),
+        ];
 
-        // Lexical candidates, query vectors and the in-memory index sync are
-        // independent.
         let model = self.service.model_id().to_owned();
         let bm25_expr = terms.fts_match().filter(|_| use_bm25);
-        let (bm25_code, bm25_docs, query_code, query_docs, vector_reads) = tokio::join!(
-            bm25::<S::Error>(&self.index, bm25_expr.as_deref(), filters[0].as_ref()),
-            bm25::<S::Error>(&self.index, bm25_expr.as_deref(), filters[1].as_ref()),
-            self.query_vector(
-                QueryTask::CodeRetrieval,
-                query,
-                use_vector && filters[0].is_some()
-            ),
-            self.query_vector(
-                QueryTask::QuestionAnswering,
-                query,
-                use_vector && filters[1].is_some()
-            ),
-            async {
-                if use_vector {
-                    self.vectors.sync::<S::Error>(&self.cache, &model).await
-                } else {
-                    Ok(VectorReads::default())
-                }
-            },
-        );
-        let vector_reads = vector_reads?;
-        let bm25_lists = [bm25_code?, bm25_docs?];
-        let query_vectors = [query_code?, query_docs?];
+        let (bm25_lists, query_vectors, vector_reads) = if use_vector
+            && !use_bm25
+            && reconciliation.chunks_with_vector < reconciliation.chunks_total
+        {
+            // Semantic-only over a partially indexed worktree: sync first so we
+            // skip embedding a query for any side that has zero loaded vectors.
+            let (vector_reads, has_vectors) =
+                self.vectors.sync::<S::Error>(&self.cache, &model).await?;
+            let want = [0, 1].map(|s| filters[s].is_some() && has_vectors[s]);
+            let query_vectors = self.query_vectors(query, want).await?;
+            ([Vec::new(), Vec::new()], query_vectors, vector_reads)
+        } else {
+            // Lexical candidates, batched query vectors and the in-memory index
+            // sync are independent; query vectors settle before any on-the-spot
+            // `Documents` job is sent.
+            let want = [
+                use_vector && filters[0].is_some(),
+                use_vector && filters[1].is_some(),
+            ];
+            let (bm25_code, bm25_docs, query_vectors, synced) = tokio::join!(
+                bm25::<S::Error>(&self.index, bm25_expr.as_deref(), filters[0].as_ref()),
+                bm25::<S::Error>(&self.index, bm25_expr.as_deref(), filters[1].as_ref()),
+                self.query_vectors(query, want),
+                async {
+                    if use_vector {
+                        self.vectors.sync::<S::Error>(&self.cache, &model).await
+                    } else {
+                        Ok((VectorReads::default(), [false, false]))
+                    }
+                },
+            );
+            let (vector_reads, _) = synced?;
+            ([bm25_code?, bm25_docs?], query_vectors?, vector_reads)
+        };
 
         // Lexical candidates without a vector are embedded now, so the vector
         // channel does not miss the chunks BM25 found.
@@ -287,20 +316,38 @@ impl<S: EmbedService> Retriever<S> {
         })
     }
 
-    async fn query_vector(
+    async fn query_vectors(
         &self,
-        task: QueryTask,
         query: &str,
-        wanted: bool,
-    ) -> Result<Option<UnitVector>, Error<S::Error>> {
-        if !wanted {
-            return Ok(None);
+        wanted: [bool; 2],
+    ) -> Result<[Option<UnitVector>; 2], Error<S::Error>> {
+        let mut requests = Vec::with_capacity(2);
+        if wanted[0] {
+            requests.push((QueryTask::CodeRetrieval, query.to_owned()));
         }
-        self.service
-            .query(task, query.to_owned())
+        if wanted[1] {
+            requests.push((QueryTask::QuestionAnswering, query.to_owned()));
+        }
+        if requests.is_empty() {
+            return Ok([None, None]);
+        }
+        let mut vectors = self
+            .service
+            .queries(requests)
             .await
-            .map(Some)
-            .map_err(Error::Embed)
+            .map_err(Error::Embed)?
+            .into_iter();
+        let code = wanted[0].then(|| {
+            vectors
+                .next()
+                .expect("EmbedService::queries returned one vector per request")
+        });
+        let docs = wanted[1].then(|| {
+            vectors
+                .next()
+                .expect("EmbedService::queries returned one vector per request")
+        });
+        Ok([code, docs])
     }
 
     /// Embeds the lexical candidates that have no vector among the first

@@ -33,6 +33,7 @@ CREATE TABLE unchunkable (
 CREATE TABLE chunks (
     id           INTEGER PRIMARY KEY,
     path         TEXT NOT NULL,
+    ext          TEXT NOT NULL DEFAULT '',
     start_line   INTEGER NOT NULL,
     end_line     INTEGER NOT NULL,
     title        TEXT NOT NULL,
@@ -41,6 +42,8 @@ CREATE TABLE chunks (
 );
 CREATE INDEX chunks_by_path ON chunks (path);
 CREATE INDEX chunks_by_hash ON chunks (content_hash);
+CREATE INDEX chunks_by_kind_ext_hash ON chunks (kind, ext, content_hash);
+CREATE INDEX chunks_by_ext_kind_hash ON chunks (ext, kind, content_hash);
 
 CREATE TABLE chunk_members (
     chunk_id   INTEGER NOT NULL,

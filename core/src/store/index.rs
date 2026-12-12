@@ -21,7 +21,7 @@ use super::{
 use crate::StateDir;
 
 /// Schema generation; a database at any other version is deleted and rebuilt.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 /// One file's change inside an atomic batch.
 #[derive(Debug)]
@@ -938,6 +938,17 @@ fn i64_of(value: u64) -> Result<i64, Error> {
     i64::try_from(value).map_err(|_| Error::IntRange(i128::from(value)))
 }
 
+/// Lower-case ASCII file extension of `path` without a leading `.`, or `""`
+/// when the file name has no extension. Matches
+/// [`crate::chunk::Language::of_path`].
+fn path_ext(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
 /// Returns `(deleted rows' content hashes, chunk rows added)`.
 fn replace<'conn>(
     conn: &'conn Connection,
@@ -946,6 +957,7 @@ fn replace<'conn>(
     chunks: &[ChunkRecord],
 ) -> Result<(Vec<ContentHash>, u64), Error> {
     let removed = remove(conn, stmts, &state.path)?;
+    let ext = path_ext(&state.path);
     cached_stmt(
         &mut stmts.insert_file,
         conn,
@@ -962,8 +974,8 @@ fn replace<'conn>(
     let chunk_stmt = cached_stmt(
         &mut stmts.insert_chunk,
         conn,
-        "INSERT INTO chunks (path, start_line, end_line, title, kind, content_hash) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO chunks (path, ext, start_line, end_line, title, kind, content_hash) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
     let member_stmt = cached_stmt(
         &mut stmts.insert_member,
@@ -979,6 +991,7 @@ fn replace<'conn>(
     for chunk in chunks {
         chunk_stmt.execute(params![
             state.path,
+            ext,
             *chunk.lines.start(),
             *chunk.lines.end(),
             chunk.title,

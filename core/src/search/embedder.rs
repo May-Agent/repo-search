@@ -22,6 +22,22 @@ pub trait EmbedService: Send + Sync {
         text: String,
     ) -> impl Future<Output = Result<UnitVector, Self::Error>> + Send;
 
+    /// Embeds each `(task, text)` query in order. Services backed by a batched
+    /// endpoint override this to send every prompt in one request; the default
+    /// calls [`Self::query`] for each item.
+    fn queries(
+        &self,
+        requests: Vec<(QueryTask, String)>,
+    ) -> impl Future<Output = Result<Vec<UnitVector>, Self::Error>> + Send {
+        async move {
+            let mut out = Vec::with_capacity(requests.len());
+            for (task, text) in requests {
+                out.push(self.query(task, text).await?);
+            }
+            Ok(out)
+        }
+    }
+
     /// Embeds `chunks` as documents and commits a vector for each to the
     /// vector cache; resolves once every one is committed. A service that
     /// also runs indexing may commit a chunk's vector from the indexing

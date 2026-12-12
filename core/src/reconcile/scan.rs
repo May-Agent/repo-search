@@ -359,36 +359,260 @@ struct Scanned {
 /// Rebuilt chunks of one file, or the read failure.
 type FileChunks = Result<Vec<PendingChunk>, Error>;
 
+/// Below this tracked-file count on a warm index, sequential `lstat`s on the
+/// scan thread cost less than spawning a scoped OS worker pool.
+const PARALLEL_STAT_THRESHOLD: usize = 256;
+
+/// Entries claimed per atomic grab when parallel-scanning a tracked list,
+/// reducing cache-line contention on warm `lstat`-only passes while keeping
+/// chunking load balanced.
+const TRACKED_STRIDE: usize = 32;
+
+/// Filesystem stamp of a regular file (such as `.git/index` or a linked
+/// worktree's `.git` pointer file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i64,
+}
+
+impl FileStamp {
+    fn of(meta: &fs::Metadata) -> Option<Self> {
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime_ns: mtime_ns(meta)?,
+        })
+    }
+}
+
+/// How a worktree's `.git` entry is validated without spurious invalidation:
+/// a main worktree's `.git` directory keeps its `(dev, ino)` across unrelated
+/// ref/log writes, while a linked worktree's `.git` pointer file keeps its
+/// full [`FileStamp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DotGitStamp {
+    Dir { dev: u64, ino: u64 },
+    File(FileStamp),
+}
+
+impl DotGitStamp {
+    fn matches(self, meta: &fs::Metadata) -> bool {
+        match self {
+            Self::Dir { dev, ino } => meta.is_dir() && meta.dev() == dev && meta.ino() == ino,
+            Self::File(stamp) => meta.is_file() && FileStamp::of(meta) == Some(stamp),
+        }
+    }
+}
+
+/// Filesystem identity of a git worktree's `.git` entry and `<git_dir>/index`.
+struct GitIndexMeta {
+    dot_git_path: PathBuf,
+    dot_git_stamp: DotGitStamp,
+    root_is_workdir: bool,
+    index_path: PathBuf,
+    index_stamp: FileStamp,
+}
+
+/// Cached git tracked-path listing held by [`super::Reconciler`] between passes,
+/// validated cheaply via `lstat` on `.git` and `<git_dir>/index`.
+pub(super) struct GitIndexCache {
+    meta: GitIndexMeta,
+    tracked: TrackedPaths,
+}
+
+impl GitIndexCache {
+    fn is_valid(&self, root: &Path) -> bool {
+        if !self.meta.root_is_workdir && fs::symlink_metadata(root.join(".git")).is_ok() {
+            return false;
+        }
+        let Ok(dot_git_meta) = fs::symlink_metadata(&self.meta.dot_git_path) else {
+            return false;
+        };
+        if !self.meta.dot_git_stamp.matches(&dot_git_meta) {
+            return false;
+        }
+        let Ok(index_meta) = fs::symlink_metadata(&self.meta.index_path) else {
+            return false;
+        };
+        index_meta.is_file() && FileStamp::of(&index_meta) == Some(self.meta.index_stamp)
+    }
+}
+
 /// Lists `root`'s files and diffs them against `stored`, the chunked files,
-/// and `recorded`, the files that failed to chunk.
+/// and `recorded`, the files that failed to chunk. Reuses `git_cache` when its
+/// `.git` and `<git_dir>/index` stamps still hold.
 pub(super) fn plan(
     root: &Path,
-    stored: HashMap<String, FileState>,
-    recorded: HashMap<String, Unchunkable>,
+    stored: &HashMap<String, FileState>,
+    recorded: &HashMap<String, Unchunkable>,
+    git_cache: Option<GitIndexCache>,
     tokens: &dyn TokenCounter,
-) -> Result<Plan, Error> {
+) -> Result<(Plan, Option<GitIndexCache>), Error> {
     let ctx = ScanCtx {
         root,
-        stored: &stored,
-        recorded: &recorded,
+        stored,
+        recorded,
         tokens,
     };
-    let Scanned { outcomes, skipped } = match tracked_paths(root) {
+    if let Some(cache) = git_cache.filter(|cache| cache.is_valid(root)) {
+        let outcomes = scan_tracked(ctx, &cache.tracked.entries)?;
+        let plan = assemble_plan_tracked(
+            &cache.tracked.entries,
+            outcomes,
+            cache.tracked.skipped.clone(),
+            stored,
+            recorded,
+        );
+        return Ok((plan, Some(cache)));
+    }
+    match tracked_paths(root) {
         Some(listed) => {
-            let TrackedPaths { entries, skipped } = listed?;
-            scan_tracked(ctx, entries, skipped)?
+            let (tracked, meta) = listed?;
+            let outcomes = scan_tracked(ctx, &tracked.entries)?;
+            let plan = assemble_plan_tracked(
+                &tracked.entries,
+                outcomes,
+                tracked.skipped.clone(),
+                stored,
+                recorded,
+            );
+            let cache = meta.map(|meta| GitIndexCache { meta, tracked });
+            Ok((plan, cache))
         }
-        None => scan_walk(ctx)?,
-    };
-    Ok(assemble_plan(outcomes, skipped, stored, recorded))
+        None => {
+            let Scanned { outcomes, skipped } = scan_walk(ctx)?;
+            Ok((
+                assemble_plan_walk(outcomes, skipped, stored, recorded),
+                None,
+            ))
+        }
+    }
+}
+
+/// Folds git-tracked `entries` and their `outcomes` into a deterministic
+/// [`Plan`] without allocating per-path strings on an unchanged warm pass.
+fn assemble_plan_tracked(
+    entries: &[(String, Language)],
+    outcomes: Vec<Outcome>,
+    skipped: Vec<Skipped>,
+    stored: &HashMap<String, FileState>,
+    recorded: &HashMap<String, Unchunkable>,
+) -> Plan {
+    if let Some(plan) = fast_unchanged_plan(
+        entries.iter().map(|(rel, _)| rel.as_str()),
+        &outcomes,
+        &skipped,
+        stored,
+        recorded,
+    ) {
+        return plan;
+    }
+    assemble_plan(
+        entries.iter().map(|(rel, _)| rel.as_str()).zip(outcomes),
+        skipped,
+        stored,
+        recorded,
+    )
+}
+
+/// Folds walked `outcomes` (in sorted path order) into a deterministic [`Plan`].
+fn assemble_plan_walk(
+    outcomes: Vec<(String, Outcome)>,
+    skipped: Vec<Skipped>,
+    stored: &HashMap<String, FileState>,
+    recorded: &HashMap<String, Unchunkable>,
+) -> Plan {
+    let unchanged_count = outcomes
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, Outcome::Live | Outcome::KeepUnchunkable(_)))
+        .count();
+    if unchanged_count == outcomes.len() && unchanged_count == stored.len() + recorded.len() {
+        let mut skipped = skipped;
+        for (rel, outcome) in outcomes {
+            if let Outcome::KeepUnchunkable(reason) = outcome {
+                skipped.push(Skipped {
+                    path: rel,
+                    reason: reason.into(),
+                });
+            }
+        }
+        return Plan {
+            changes: Vec::new(),
+            texts: HashMap::new(),
+            restamped: Vec::new(),
+            files_scanned: unchanged_count as u64,
+            files_added: 0,
+            files_modified: 0,
+            files_removed: 0,
+            files_restamped: 0,
+            files_chunked: 0,
+            skipped,
+        };
+    }
+    let mut owned = Vec::with_capacity(outcomes.len());
+    let mut only_outcomes = Vec::with_capacity(outcomes.len());
+    for (rel, outcome) in outcomes {
+        owned.push(rel);
+        only_outcomes.push(outcome);
+    }
+    assemble_plan(
+        owned.iter().map(String::as_str).zip(only_outcomes),
+        skipped,
+        stored,
+        recorded,
+    )
+}
+
+/// Fast path when every visited file matched its stored or recorded
+/// fingerprint and every stored/recorded path was visited (`stored` and
+/// `recorded` are disjoint, and visited paths are distinct).
+fn fast_unchanged_plan<'a>(
+    paths: impl Iterator<Item = &'a str>,
+    outcomes: &[Outcome],
+    skipped: &[Skipped],
+    stored: &HashMap<String, FileState>,
+    recorded: &HashMap<String, Unchunkable>,
+) -> Option<Plan> {
+    let unchanged_count = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, Outcome::Live | Outcome::KeepUnchunkable(_)))
+        .count();
+    if unchanged_count != outcomes.len() || unchanged_count != stored.len() + recorded.len() {
+        return None;
+    }
+    let mut skipped = skipped.to_vec();
+    for (rel, outcome) in paths.zip(outcomes) {
+        if let Outcome::KeepUnchunkable(reason) = outcome {
+            skipped.push(Skipped {
+                path: rel.to_owned(),
+                reason: reason.clone().into(),
+            });
+        }
+    }
+    Some(Plan {
+        changes: Vec::new(),
+        texts: HashMap::new(),
+        restamped: Vec::new(),
+        files_scanned: unchanged_count as u64,
+        files_added: 0,
+        files_modified: 0,
+        files_removed: 0,
+        files_restamped: 0,
+        files_chunked: 0,
+        skipped,
+    })
 }
 
 /// Folds `outcomes` (in sorted path order) into a deterministic [`Plan`].
-fn assemble_plan(
-    outcomes: Vec<(String, Outcome)>,
+fn assemble_plan<'a>(
+    outcomes: impl ExactSizeIterator<Item = (&'a str, Outcome)>,
     skipped: Vec<Skipped>,
-    stored: HashMap<String, FileState>,
-    recorded: HashMap<String, Unchunkable>,
+    stored: &HashMap<String, FileState>,
+    recorded: &HashMap<String, Unchunkable>,
 ) -> Plan {
     let mut plan = Plan {
         changes: Vec::new(),
@@ -404,7 +628,7 @@ fn assemble_plan(
     };
     // Paths whose stored rows this pass keeps, rewrites or replaces; any
     // other stored path is gone.
-    let mut live: HashSet<String> = HashSet::with_capacity(outcomes.len());
+    let mut live: HashSet<&'a str> = HashSet::with_capacity(outcomes.len());
     for (rel, outcome) in outcomes {
         match outcome {
             Outcome::NotAFile => {}
@@ -424,25 +648,25 @@ fn assemble_plan(
             }
             Outcome::KeepUnchunkable(reason) => {
                 plan.files_scanned += 1;
-                live.insert(rel.clone());
+                live.insert(rel);
                 plan.skipped.push(Skipped {
-                    path: rel,
+                    path: rel.to_owned(),
                     reason: reason.into(),
                 });
             }
             Outcome::RestampUnchunkable(state, reason) => {
                 plan.files_scanned += 1;
                 plan.files_restamped += 1;
-                live.insert(rel.clone());
+                live.insert(rel);
                 plan.skipped.push(Skipped {
-                    path: rel,
+                    path: rel.to_owned(),
                     reason: reason.into(),
                 });
                 plan.changes.push(FileChange::RestampUnchunkable(state));
             }
             Outcome::NotUtf8(state) => {
                 plan.files_scanned += 1;
-                let was_chunked = stored.contains_key(&rel);
+                let was_chunked = stored.contains_key(rel);
                 live.insert(rel);
                 plan.unchunkable(
                     was_chunked,
@@ -459,7 +683,7 @@ fn assemble_plan(
                     Ok(chunked) => chunked,
                     Err(error) => {
                         tracing::warn!(path = %rel, %error, "recording a file that does not parse");
-                        let was_chunked = stored.contains_key(&rel);
+                        let was_chunked = stored.contains_key(rel);
                         live.insert(rel);
                         plan.unchunkable(
                             was_chunked,
@@ -476,7 +700,7 @@ fn assemble_plan(
                     plan.texts
                         .entry(record.content_hash)
                         .or_insert_with(|| PendingChunk {
-                            path: rel.clone(),
+                            path: rel.to_owned(),
                             title: record.title.clone(),
                             lines: record.lines.clone(),
                             content_hash: record.content_hash,
@@ -484,7 +708,7 @@ fn assemble_plan(
                         });
                     records.push(record);
                 }
-                if stored.contains_key(&rel) {
+                if stored.contains_key(rel) {
                     plan.files_modified += 1;
                 } else {
                     plan.files_added += 1;
@@ -500,7 +724,7 @@ fn assemble_plan(
     let mut gone: Vec<String> = stored
         .values()
         .chain(recorded.values().map(|record| &record.state))
-        .filter(|state| !live.contains(&state.path))
+        .filter(|state| !live.contains(state.path.as_str()))
         .map(|state| state.path.clone())
         .collect();
     gone.sort_unstable();
@@ -657,8 +881,9 @@ fn is_vanished(err: &ignore::Error) -> bool {
 /// `root`'s git index entries: `None` when `root` is not inside a git
 /// worktree (or the worktree's index cannot be read as files), else the
 /// supported tracked paths under it, sorted and deduplicated across conflict
-/// stages without touching the filesystem.
-fn tracked_paths(root: &Path) -> Option<Result<TrackedPaths, Error>> {
+/// stages without touching the filesystem, together with the filesystem stamps
+/// needed to validate a cached copy on the next pass.
+fn tracked_paths(root: &Path) -> Option<Result<(TrackedPaths, Option<GitIndexMeta>), Error>> {
     let repo = git2::Repository::discover(root).ok()?;
     let workdir = repo.workdir()?;
     // `root` is `workdir` or under it; the prefix in the index's
@@ -668,6 +893,36 @@ fn tracked_paths(root: &Path) -> Option<Result<TrackedPaths, Error>> {
         .zip(std::fs::canonicalize(workdir).ok())
         .and_then(|(root, workdir)| root.strip_prefix(&workdir).ok().map(|p| p.to_owned()))
         .and_then(|prefix| rel_string(&prefix))?;
+    // Snapshot `.git` and `<git_dir>/index` BEFORE reading the index so a
+    // concurrent `git add`/`git rm` during `repo.index()` can never stamp
+    // stale entries with the newer file's metadata.
+    let dot_git_path = workdir.join(".git");
+    let dot_git_stamp = fs::symlink_metadata(&dot_git_path).ok().and_then(|meta| {
+        if meta.is_dir() {
+            Some(DotGitStamp::Dir {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        } else if meta.is_file() {
+            FileStamp::of(&meta).map(DotGitStamp::File)
+        } else {
+            None
+        }
+    });
+    let index_path = repo.path().join("index");
+    let index_stamp = fs::symlink_metadata(&index_path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .and_then(|meta| FileStamp::of(&meta));
+    let cache_meta = dot_git_stamp
+        .zip(index_stamp)
+        .map(|(dot_git_stamp, index_stamp)| GitIndexMeta {
+            dot_git_path,
+            dot_git_stamp,
+            root_is_workdir: prefix.is_empty(),
+            index_path,
+            index_stamp,
+        });
     Some((|| {
         let index = repo.index()?;
         let mut entries: Vec<(String, Language)> = Vec::with_capacity(index.len());
@@ -716,24 +971,56 @@ fn tracked_paths(root: &Path) -> Option<Result<TrackedPaths, Error>> {
         }
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         entries.dedup_by(|a, b| a.0 == b.0);
-        Ok(TrackedPaths { entries, skipped })
+        Ok((TrackedPaths { entries, skipped }, cache_meta))
     })())
 }
 
-/// Stats, reads, hashes, validates and chunks git-tracked `entries` in
-/// parallel, returning outcomes in `entries`'s sorted path order.
-fn scan_tracked(
+/// Stats and processes one tracked entry into its [`Outcome`].
+fn scan_tracked_entry(
     ctx: ScanCtx<'_>,
-    entries: Vec<(String, Language)>,
-    skipped: Vec<Skipped>,
-) -> Result<Scanned, Error> {
+    full_path: &mut PathBuf,
+    rel: &str,
+    language: Language,
+    chunkers: &mut Chunkers,
+) -> Result<Outcome, Error> {
+    full_path.clear();
+    full_path.push(ctx.root);
+    full_path.push(rel);
+    match fs::symlink_metadata(&*full_path) {
+        Ok(meta) if meta.is_file() => Fingerprint::from_meta(rel, &meta)
+            .and_then(|fp| ctx.process_file(full_path, rel, language, fp, chunkers)),
+        Ok(_) => Ok(Outcome::NotAFile),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Outcome::NotAFile),
+        Err(source) => Err(Error::Io {
+            path: rel.to_owned(),
+            source,
+        }),
+    }
+}
+
+/// Stats, reads, hashes, validates and chunks git-tracked `entries`,
+/// returning outcomes in `entries`'s sorted path order.
+fn scan_tracked(ctx: ScanCtx<'_>, entries: &[(String, Language)]) -> Result<Vec<Outcome>, Error> {
     if entries.is_empty() {
-        return Ok(Scanned {
-            outcomes: Vec::new(),
-            skipped,
-        });
+        return Ok(Vec::new());
     }
     let workers = available_parallelism().min(entries.len());
+    let warm = !ctx.stored.is_empty() || !ctx.recorded.is_empty();
+    if workers == 1 || (warm && entries.len() < PARALLEL_STAT_THRESHOLD) {
+        let mut chunkers = Chunkers::default();
+        let mut full_path = PathBuf::with_capacity(ctx.root.as_os_str().len() + 128);
+        let mut outcomes = Vec::with_capacity(entries.len());
+        for (rel, language) in entries {
+            outcomes.push(scan_tracked_entry(
+                ctx,
+                &mut full_path,
+                rel,
+                *language,
+                &mut chunkers,
+            )?);
+        }
+        return Ok(outcomes);
+    }
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let per_worker: Vec<Vec<(usize, Result<Outcome, Error>)>> = std::thread::scope(|scope| {
@@ -747,32 +1034,30 @@ fn scan_tracked(
                         if failed.load(Ordering::Relaxed) {
                             break;
                         }
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        if idx >= entries.len() {
+                        let start = next.fetch_add(TRACKED_STRIDE, Ordering::Relaxed);
+                        if start >= entries.len() {
                             break;
                         }
-                        let (rel, language) = &entries[idx];
-                        full_path.clear();
-                        full_path.push(ctx.root);
-                        full_path.push(rel);
-                        let res = match fs::symlink_metadata(&full_path) {
-                            Ok(meta) if meta.is_file() => Fingerprint::from_meta(rel, &meta)
-                                .and_then(|fp| {
-                                    ctx.process_file(&full_path, rel, *language, fp, &mut chunkers)
-                                }),
-                            Ok(_) => Ok(Outcome::NotAFile),
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Outcome::NotAFile),
-                            Err(source) => Err(Error::Io {
-                                path: rel.clone(),
-                                source,
-                            }),
-                        };
-                        if res.is_err() {
-                            failed.store(true, Ordering::Relaxed);
+                        let end = (start + TRACKED_STRIDE).min(entries.len());
+                        for (offset, (rel, language)) in entries[start..end].iter().enumerate() {
+                            if failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = start + offset;
+                            let res = scan_tracked_entry(
+                                ctx,
+                                &mut full_path,
+                                rel,
+                                *language,
+                                &mut chunkers,
+                            );
+                            if res.is_err() {
+                                failed.store(true, Ordering::Relaxed);
+                                out.push((idx, res));
+                                break;
+                            }
                             out.push((idx, res));
-                            break;
                         }
-                        out.push((idx, res));
                     }
                     out
                 })
@@ -797,17 +1082,10 @@ fn scan_tracked(
         }
         unreachable!("failed flag is set only when an Err was pushed");
     }
-    let outcomes = entries
+    Ok(slots
         .into_iter()
-        .zip(slots)
-        .map(|((rel, _), slot)| {
-            (
-                rel,
-                slot.expect("every entry ran").expect("checked no errors"),
-            )
-        })
-        .collect();
-    Ok(Scanned { outcomes, skipped })
+        .map(|slot| slot.expect("every entry ran").expect("checked no errors"))
+        .collect())
 }
 
 #[derive(Default)]
